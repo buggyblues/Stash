@@ -296,9 +296,9 @@ final class RepositoryParityTests: XCTestCase {
         XCTAssertEqual(try reader.connection.scalarInt("SELECT 42"), 42)
     }
 
-    func testSearchRefinementBenchmarkWithTenThousandItems() throws {
+    func testSearchRefinementBenchmarkWithHundredThousandItems() throws {
         try database.executeScript("""
-        WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 10000)
+        WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 100000)
         INSERT INTO clipboard_items(id, content, content_type, content_hash, preview, created_at, updated_at)
         SELECT 'entry_' || n,
                CASE WHEN n <= 8 THEN 'selective match ' ELSE 'ordinary clipboard text ' END || n,
@@ -321,7 +321,7 @@ final class RepositoryParityTests: XCTestCase {
             XCTAssertEqual(try subject.searchItems("selective").count, 8)
             narrowed.append(try measureSearch(subject))
         }
-        print("10K search, 21 samples, median ms: cold=\(cold.sorted()[10]), narrowed=\(narrowed.sorted()[10])")
+        print("100K search, 21 samples, median ms: cold=\(cold.sorted()[10]), narrowed=\(narrowed.sorted()[10])")
     }
 
     func testRefreshingCaptureByHashReturnsUpdatedItemAndPreservesUsage() throws {
@@ -329,6 +329,8 @@ final class RepositoryParityTests: XCTestCase {
         try repository.insertItem(makeItem(id: "one", content: "payload", created: 1, useCount: 4))
         let refreshed = try XCTUnwrap(try repository.refreshItemByHash("hash-one", at: 2))
         XCTAssertEqual(refreshed.updatedAt, 2)
+        // A snapshot can finish after a newer edit on the UI or sync connection.
+        XCTAssertEqual(try repository.refreshItemByHash("hash-one", at: 1)?.updatedAt, 2)
         XCTAssertEqual(refreshed.createdAt, 1)
         XCTAssertEqual(refreshed.useCount, 4)
         XCTAssertEqual(refreshed.content, "payload")

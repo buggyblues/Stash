@@ -45,10 +45,15 @@ public struct EncryptedSyncFile: Codable, Equatable, Sendable {
 public struct SyncState: Codable, Equatable, Sendable {
     public var lastSyncTime: Int64
     public var processedFiles: [String]
+    public var portableImages: Bool?
+    public var awaitingImages: Bool?
 
-    public init(lastSyncTime: Int64 = 0, processedFiles: [String] = []) {
+    public init(lastSyncTime: Int64 = 0, processedFiles: [String] = [],
+                portableImages: Bool? = true, awaitingImages: Bool? = nil) {
         self.lastSyncTime = lastSyncTime
         self.processedFiles = processedFiles
+        self.portableImages = portableImages
+        self.awaitingImages = awaitingImages
     }
 }
 
@@ -61,10 +66,13 @@ public final class ICloudSync {
     private let syncDirectory: URL
     private let stateURL: URL
     private let deviceIdURL: URL
+    private let images: SyncImages
+    private var portableImages = false
+    private var awaitingImages = false
 
     private let worker = DispatchQueue(label: "com.zpaste.sync", qos: .utility)
     @MainActor private var timer: Timer?
-    @MainActor private var syncing = false
+    @MainActor private var activePass: Progress?
     @MainActor private var completions: [() -> Void] = []
     private var lastSyncTime: Int64 = 0
     private var processedFiles: Set<String> = []
@@ -78,12 +86,14 @@ public final class ICloudSync {
         repository: Repository,
         syncDirectory: URL = AppPaths.iCloudSyncDirectory,
         stateURL: URL = AppPaths.syncStateURL,
-        deviceIdURL: URL = AppPaths.deviceIdURL
+        deviceIdURL: URL = AppPaths.deviceIdURL,
+        imagesDirectory: URL = AppPaths.imagesDirectory
     ) {
         self.repository = repository
         self.syncDirectory = syncDirectory
         self.stateURL = stateURL
         self.deviceIdURL = deviceIdURL
+        self.images = SyncImages(directory: imagesDirectory)
         self.deviceId = Self.loadDeviceId(from: deviceIdURL)
         loadState()
     }
@@ -101,7 +111,10 @@ public final class ICloudSync {
         guard timer == nil else { return }
         requestSync()
         let timer = Timer(timeInterval: Self.syncInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.requestSync() }
+            Task { @MainActor in
+                guard let self, self.timer != nil else { return }
+                self.requestSync()
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
@@ -110,23 +123,32 @@ public final class ICloudSync {
     @MainActor public func stop() {
         timer?.invalidate()
         timer = nil
+        activePass?.cancel()
+        activePass = nil
+        finishRequests()
+    }
+
+    @MainActor private func finishRequests() {
+        let callbacks = completions
+        completions.removeAll()
+        callbacks.forEach { $0() }
     }
 
     /// Manual and scheduled requests share the in-flight pass. UI callbacks
     /// are delivered once the atomic writes and import transactions finish.
     @MainActor public func requestSync(completion: (() -> Void)? = nil) {
         if let completion { completions.append(completion) }
-        guard !syncing else { return }
-        syncing = true
+        guard activePass == nil else { return }
+        let pass = Progress(totalUnitCount: 1)
+        activePass = pass
         worker.async {
-            self.exportOnWorker()
-            let imported = self.importOnWorker()
+            self.exportOnWorker(pass)
+            let imported = self.importOnWorker(pass)
             DispatchQueue.main.async {
-                self.syncing = false
-                let callbacks = self.completions
-                self.completions.removeAll()
                 if imported { self.onImported?() }
-                callbacks.forEach { $0() }
+                guard self.activePass === pass else { return }
+                self.activePass = nil
+                self.finishRequests()
             }
         }
     }
@@ -149,9 +171,20 @@ public final class ICloudSync {
         worker.sync { exportOnWorker() }
     }
 
-    private func exportOnWorker() {
+    private func exportOnWorker(_ pass: Progress? = nil) {
+        guard pass?.isCancelled != true else { return }
         do {
             try ensureSyncDirectory()
+            if !portableImages {
+                // Old checkpoints can predate every file-backed image. Re-enqueue
+                // only image references, once, without changing user timestamps.
+                try repository.connection.execute("""
+                INSERT OR IGNORE INTO sync_pending_items(item_id)
+                SELECT id FROM clipboard_items WHERE content_type = 'image' AND substr(content, 1, 1) IN ('/', '~')
+                """)
+                portableImages = true
+                saveState()
+            }
             let boundary = Self.now()
             // Capture workers and remote peers may commit an older timestamp.
             // A sequence watermark preserves those writes even across a crash.
@@ -165,13 +198,24 @@ public final class ICloudSync {
             // Only retire old deltas after the complete replacement is on disk.
             let previous = try FileManager.default.contentsOfDirectory(atPath: syncDirectory.path)
                 .filter { $0.hasPrefix("sync_\(deviceId)_") && $0.hasSuffix(".json") }
-            let compact = previous.lazy.filter { !$0.hasSuffix(".snapshot.json") }.count >= 5
+            let compact = !awaitingImages && previous.lazy.filter { !$0.hasSuffix(".snapshot.json") }.count >= 5
             let snapshot = compact || lastSyncTime == 0
             var batch: [SyncChange] = []
             var bytes = 0
+            var unavailable: [String] = []
             try repository.visitSyncItems(since: compact ? nil : lastSyncTime, through: boundary, pendingThrough: pending) { item in
-                let change = SyncChange(operation: "add", item: item, timestamp: item.updatedAt, deviceId: deviceId)
-                let size = item.content.utf8.count + (item.preview?.utf8.count ?? 0)
+                if pass?.isCancelled == true { throw CancellationError() }
+                let portable: ClipboardItem
+                switch images.export(item) {
+                case let .ready(result): portable = result
+                case .unavailable:
+                    unavailable.append(item.id)
+                    return
+                case .foreignPath:
+                    return
+                }
+                let change = SyncChange(operation: "add", item: portable, timestamp: item.updatedAt, deviceId: deviceId)
+                let size = portable.content.utf8.count + (item.preview?.utf8.count ?? 0)
                     + (item.metadata?.utf8.count ?? 0) + 256
                 if !batch.isEmpty && (bytes + size > 8 * 1024 * 1024 || batch.count >= 4096) {
                     try writeBatch(batch, at: boundary, snapshot: snapshot)
@@ -181,17 +225,28 @@ public final class ICloudSync {
                 batch.append(change)
                 bytes += size
             }
+            guard pass?.isCancelled != true else { return }
             if !batch.isEmpty { try writeBatch(batch, at: boundary, snapshot: snapshot) }
-            if compact {
+            if compact && unavailable.isEmpty {
                 for old in previous {
                     try? FileManager.default.removeItem(at: syncDirectory.appendingPathComponent(old))
                 }
             }
-            if pending > 0 {
-                try repository.connection.execute("DELETE FROM sync_pending_items WHERE sequence <= ?", [.int(Int64(pending))])
+            if pending > 0 || !unavailable.isEmpty {
+                try repository.connection.transaction {
+                    try repository.connection.execute("DELETE FROM sync_pending_items WHERE sequence <= ?", [.int(Int64(pending))])
+                    for id in unavailable {
+                        try repository.connection.execute("""
+                        INSERT OR IGNORE INTO sync_pending_items(item_id) SELECT id FROM clipboard_items WHERE id = ?
+                        """, [.text(id)])
+                    }
+                }
             }
+            awaitingImages = !unavailable.isEmpty
             lastSyncTime = boundary
             saveState()
+        } catch is CancellationError {
+            return
         } catch {
             NSLog("[iCloudSync] export error: \(error.localizedDescription)")
         }
@@ -219,7 +274,8 @@ public final class ICloudSync {
         if worker.sync(execute: { importOnWorker() }) { onImported?() }
     }
 
-    private func importOnWorker() -> Bool {
+    private func importOnWorker(_ pass: Progress? = nil) -> Bool {
+        guard pass?.isCancelled != true else { return false }
         var imported = false
         do {
             try ensureSyncDirectory()
@@ -230,6 +286,7 @@ public final class ICloudSync {
             let oldProcessed = processedFiles
             processedFiles.formIntersection(files)
             for file in files where !processedFiles.contains(file) {
+                if pass?.isCancelled == true { break }
                 do {
                     let url = syncDirectory.appendingPathComponent(file)
                     let data = try Data(contentsOf: url)
@@ -237,12 +294,15 @@ public final class ICloudSync {
                     let modified = try repository.connection.transaction {
                         var modified = false
                         for change in syncFile.changes {
+                            if pass?.isCancelled == true { throw CancellationError() }
                             if try apply(change) { modified = true }
                         }
                         return modified
                     }
                     processedFiles.insert(file)
                     imported = imported || modified
+                } catch is CancellationError {
+                    break
                 } catch {
                     NSLog("[iCloudSync] failed to import \(file)")
                 }
@@ -290,8 +350,26 @@ public final class ICloudSync {
             let existing = try repository.getItemByHash(change.item.contentHash)
                 ?? repository.getItemById(change.item.id)
             var merged = change.item
+            let sameImage = existing?.contentType == "image" && merged.contentType == "image"
+                && existing?.contentHash == merged.contentHash
+            if images.isPath(merged) {
+                // A legacy peer's absolute path belongs to its machine. Preserve
+                // a known local payload for metadata updates or skip this change.
+                guard let existing, sameImage, !images.isPath(existing) || images.hasLocalFile(existing) else { return false }
+                merged.content = existing.content
+            }
             if let existing {
-                guard change.item.updatedAt > existing.updatedAt else { return false }
+                guard merged.updatedAt > existing.updatedAt else {
+                    // A portable replay may have the same or an older timestamp
+                    // than an already-imported broken path. Only repair the bytes.
+                    guard sameImage, images.isPath(existing), !images.hasLocalFile(existing),
+                          images.verifiedInline(merged) else { return false }
+                    var repaired = existing
+                    repaired.content = merged.content
+                    try repository.updateItem(repaired)
+                    return true
+                }
+                if sameImage && images.hasLocalFile(existing) { merged.content = existing.content }
                 merged.id = existing.id
                 if try !repository.getItemTagSlugs(existing.id).isEmpty { merged.isFavorite = false }
                 try repository.updateItem(merged)
@@ -321,12 +399,15 @@ public final class ICloudSync {
         guard let data = try? Data(contentsOf: stateURL),
               let state = try? JSONDecoder().decode(SyncState.self, from: data)
         else { return }
+        portableImages = state.portableImages == true
+        awaitingImages = state.awaitingImages == true
         lastSyncTime = state.lastSyncTime
         processedFiles = Set(state.processedFiles)
     }
 
     private func saveState() {
-        let state = SyncState(lastSyncTime: lastSyncTime, processedFiles: Array(processedFiles))
+        let state = SyncState(lastSyncTime: lastSyncTime, processedFiles: Array(processedFiles),
+                              portableImages: portableImages, awaitingImages: awaitingImages)
         guard let data = try? JSONEncoder().encode(state) else { return }
         try? data.write(to: stateURL, options: .atomic)
     }

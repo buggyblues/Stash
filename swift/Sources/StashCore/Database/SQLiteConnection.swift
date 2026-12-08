@@ -221,6 +221,24 @@ public final class SQLiteConnection {
         try visitRowsLocked(sql, bindings, cancellable: false, visit)
     }
 
+    /// Common terms usually fill a page from the recency index immediately. If
+    /// the probe walks thousands of rows, scan the table in physical order.
+    func searchRows(_ ordered: String, sequential: String, bindings: [SQLValue]) throws -> [SQLRow] {
+        lock.lock()
+        defer { lock.unlock() }
+        // max(rowid) is an index seek and approximates population without counting the
+        // table. A larger history gets a proportionally longer chance to fill its page.
+        let highWater = try scalarInt("SELECT max(rowid) FROM clipboard_items")
+        let intervals = max(32, highWater / 512)
+        var rows: [SQLRow] = []
+        do {
+            try visitRowsLocked(ordered, bindings, cancellable: true, probeIntervals: intervals) { rows.append($0) }
+            return rows
+        } catch ReadProgress.Limit.reached {
+            return try query(sequential, bindings, cancellable: true)
+        }
+    }
+
     /// Returns the first column of the first row as an integer.
     public func scalarInt(_ sql: String, _ bindings: [SQLValue] = []) throws -> Int {
         let rows = try query(sql, bindings)
@@ -287,7 +305,7 @@ public final class SQLiteConnection {
         }
     }
 
-    private func visitRowsLocked(_ sql: String, _ bindings: [SQLValue], cancellable: Bool,
+    private func visitRowsLocked(_ sql: String, _ bindings: [SQLValue], cancellable: Bool, probeIntervals: Int? = nil,
                                  _ visit: (SQLRow) throws -> Void) throws {
         let statement = try prepareLocked(sql)
         defer { sqlite3_finalize(statement) }
@@ -295,23 +313,34 @@ public final class SQLiteConnection {
 
         let observeCancellation = cancellable && sqlite3_stmt_readonly(statement) != 0
             && withUnsafeCurrentTask { $0 != nil }
-        if observeCancellation {
+        let progress = (observeCancellation || probeIntervals != nil) ? ReadProgress(intervals: probeIntervals) : nil
+        if let progress {
             try Task.checkCancellation()
-            // Invoked synchronously on the Swift task executing sqlite3_step.
-            // Scope the callback to this statement while holding the connection lock.
-            sqlite3_progress_handler(handle, 1024, { _ in Task.isCancelled ? 1 : 0 }, nil)
+            // sqlite3_step invokes this callback synchronously on the calling task.
+            sqlite3_progress_handler(handle, 1024, { context in
+                guard let context else { return 0 }
+                return Unmanaged<ReadProgress>.fromOpaque(context).takeUnretainedValue().shouldStop()
+            }, Unmanaged.passUnretained(progress).toOpaque())
         }
         defer {
-            if observeCancellation { sqlite3_progress_handler(handle, 0, nil, nil) }
+            if let progress {
+                sqlite3_progress_handler(handle, 0, nil, nil)
+                withExtendedLifetime(progress) {}
+            }
         }
         while true {
             let status = sqlite3_step(statement)
             if status == SQLITE_ROW {
+                // As soon as the ordered plan produces a match, let it continue to
+                // its limit. A common term should never pay for a whole-table sort.
+                progress?.finishProbe()
                 try visit(readRow(statement))
             } else if status == SQLITE_DONE {
                 break
-            } else if status == SQLITE_INTERRUPT && observeCancellation && Task.isCancelled {
-                throw CancellationError()
+            } else if status == SQLITE_INTERRUPT {
+                if Task.isCancelled { throw CancellationError() }
+                if progress?.exhausted == true { throw ReadProgress.Limit.reached }
+                throw SQLiteError.statementFailed(errorMessage)
             } else {
                 throw SQLiteError.statementFailed(errorMessage)
             }
@@ -391,6 +420,23 @@ public final class SQLiteConnection {
     private var errorMessage: String {
         guard let handle else { return "database is closed" }
         return String(cString: sqlite3_errmsg(handle))
+    }
+}
+
+private final class ReadProgress {
+    enum Limit: Error { case reached }
+    private var remainingIntervals: Int?
+    var exhausted: Bool { remainingIntervals == 0 }
+
+    init(intervals: Int?) { remainingIntervals = intervals }
+
+    func finishProbe() { remainingIntervals = nil }
+
+    func shouldStop() -> Int32 {
+        if Task.isCancelled { return 1 }
+        guard let count = remainingIntervals else { return 0 }
+        remainingIntervals = count - 1
+        return exhausted ? 1 : 0
     }
 }
 

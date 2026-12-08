@@ -171,6 +171,57 @@ final class SyncRegressionTests: XCTestCase {
         XCTAssertEqual(Set(try repo.getCategories().map(\.id)), ["keep", "also-keep"])
     }
 
+    @MainActor func testDisablingQueuedSyncLeavesChangesAvailableForNextRequest() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let repo = try makeRepository()
+        try repo.insertItem(ClipboardItem(id: "queued", content: "text", contentType: "text",
+                                          contentHash: "queued", createdAt: 1, updatedAt: 1))
+        let service = sync(repo, directory)
+        let cloud = directory.appendingPathComponent("cloud")
+        // The worker cannot take the export watermark until the UI disables sync.
+        try repo.connection.transaction {
+            service.start()
+            service.stop()
+        }
+        service.importChanges() // Drain the serial worker without exporting.
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: cloud.path).isEmpty)
+        let done = expectation(description: "next request completes")
+        service.requestSync { done.fulfill() }
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cloud.path).count, 1)
+    }
+
+    func testMultiFileSnapshotRetainsEveryItemAcrossReplay() throws {
+        try withDirectory { dir in
+            let source = try makeRepository()
+            let transmitter = sync(source, dir)
+            let payload = String(repeating: "01234567", count: 1_024)
+            try source.connection.transaction {
+                for index in 0..<2_100 {
+                    let id = String(index)
+                    try source.insertItem(ClipboardItem(id: id, content: payload, contentType: "text",
+                                                        contentHash: id, createdAt: 1, updatedAt: 1))
+                }
+            }
+            transmitter.exportChanges()
+            let cloud = dir.appendingPathComponent("cloud")
+            XCTAssertGreaterThan(try FileManager.default.contentsOfDirectory(atPath: cloud.path).count, 1)
+            let receiver = try makeRepository()
+            let state = dir.appendingPathComponent("peer-state")
+            let identity = dir.appendingPathComponent("peer-id")
+            func restart() -> ICloudSync {
+                ICloudSync(repository: receiver, syncDirectory: cloud, stateURL: state, deviceIdURL: identity)
+            }
+            restart().importChanges()
+            try FileManager.default.removeItem(at: state)
+            restart().importChanges()
+            XCTAssertEqual(try receiver.getItemCount(), 2_100)
+            XCTAssertEqual(try receiver.getItemById("2099")?.content, payload)
+        }
+    }
+
     func testEncryptionReadsNodeAES256GCMFixtureAndRoundTrips() throws {
         // Produced by the original Node crypto settings: PBKDF2 SHA512 / 100000 / 32-byte key / 16-byte IV.
         let fixture = EncryptedPayload(ciphertext: "mw5bDeCUlyqfbFu12Q+GDUEWg8w59U3L3B6ZkMmYDbGftw==",
@@ -197,7 +248,8 @@ final class SyncRegressionTests: XCTestCase {
         try repo.applyTags(itemId: "tagged", slugs: ["keep"])
         try repo.connection.execute("UPDATE clipboard_items SET is_pinned = 1 WHERE id = 'pinned'")
         try repo.connection.execute("UPDATE clipboard_items SET is_favorite = 1 WHERE id = 'favorite'")
-        try repo.cleanupByRetention(days: 1)
+        XCTAssertTrue(try repo.pruneHistory(maxItems: 2000, retentionDays: 1))
+        XCTAssertFalse(try repo.pruneHistory(maxItems: 2000, retentionDays: 1))
         XCTAssertEqual(Set(try repo.getItems().map(\.id)), ["tagged", "pinned", "favorite"])
     }
 

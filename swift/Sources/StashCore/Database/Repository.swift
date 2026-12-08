@@ -236,7 +236,15 @@ public final class Repository {
         params.append(.int(Int64(options.limit)))
         params.append(.int(Int64(options.offset)))
 
-        let rows = try db.query(query, params, cancellable: true)
+        let rows: [SQLRow]
+        if ids == nil, leftFilter.isAll, options.contentType == nil, options.sourceApp == nil,
+           !options.includeContent, options.offset == 0, (1...64).contains(options.limit),
+           let search = options.searchQuery, !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let sequential = query.replacingOccurrences(of: fromClause, with: fromClause + " NOT INDEXED")
+            rows = try db.searchRows(query, sequential: sequential, bindings: params)
+        } else {
+            rows = try db.query(query, params, cancellable: true)
+        }
         return rows.map { maybeDecrypt(item(from: $0)) }
     }
 
@@ -262,7 +270,7 @@ public final class Repository {
     /// Touches an existing capture and returns its new state with one indexed lookup.
     public func refreshItemByHash(_ hash: String, at timestamp: Int64) throws -> ClipboardItem? {
         let rows = try db.query(
-            "UPDATE clipboard_items SET updated_at = ? WHERE content_hash = ? RETURNING *",
+            "UPDATE clipboard_items SET updated_at = MAX(updated_at, ?) WHERE content_hash = ? RETURNING *",
             [.int(timestamp), .text(hash)]
         )
         return rows.first.map { maybeDecrypt(item(from: $0)) }
@@ -405,6 +413,17 @@ public final class Repository {
     }
 
     // MARK: - Cleanup
+
+    /// Run both retention policies on one writer snapshot. An idle maintenance
+    /// pass should not invalidate panel results or rebuild menus.
+    public func pruneHistory(maxItems: Int, retentionDays: Int) throws -> Bool {
+        try db.transaction {
+            let before = try db.scalarInt("SELECT total_changes()")
+            try autoCleanup(maxItems: maxItems)
+            try cleanupByRetention(days: retentionDays)
+            return try db.scalarInt("SELECT total_changes()") != before
+        }
+    }
 
     public func autoCleanup(maxItems: Int = 2000) throws {
         let count = try getItemCount()

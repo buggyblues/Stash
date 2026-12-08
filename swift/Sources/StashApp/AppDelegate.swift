@@ -31,6 +31,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var queueManager: SequenceQueueManager!
     private var updateController: UpdateController!
     private var autoCleanupTimer: Timer?
+    private var cleanupTask: Task<Bool, Error>?
     private var autoUpdateTimer: Timer?
     private var appearanceSubscription: AnyCancellable?
 
@@ -218,12 +219,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func configureMonitor() {
         let monitor = ClipboardMonitor(repository: repository)
         monitor.onNewItemHandler = { [weak self] item in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.panelModel.addItem(item)
-                self.refreshVisibleWidget()
-                self.trayController.refresh()
-            }
+            guard let self else { return }
+            self.panelModel.addItem(item)
+            self.refreshVisibleWidget()
+            self.trayController.refresh()
         }
         clipboardMonitor = monitor
     }
@@ -501,13 +500,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startAutoCleanup() {
         let timer = Timer(timeInterval: 10 * 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
-            guard let self else { return }
-            let maxItems = self.settings.maxItems
-            try? self.repository.autoCleanup(maxItems: maxItems)
-            try? self.repository.cleanupByRetention(days: self.settings.historyRetention)
-            self.panelModel.loadItems()
-            self.refreshVisibleWidget()
-            self.trayController.refresh()
+                guard let self, self.cleanupTask == nil else { return }
+                let limit = self.settings.maxItems
+                let days = self.settings.historyRetention
+                let path = self.database.path
+                let task = Task.detached(priority: .utility) {
+                    let maintenance = Repository(db: try SQLiteConnection(path: path))
+                    return try maintenance.pruneHistory(maxItems: limit, retentionDays: days)
+                }
+                self.cleanupTask = task
+                defer { self.cleanupTask = nil }
+                do {
+                    if try await task.value {
+                        if self.panelModel.isVisible { self.panelModel.loadItems() }
+                        else { self.panelModel.hasPendingReload = true }
+                        self.refreshVisibleWidget()
+                        self.trayController.refresh()
+                    }
+                } catch {
+                    NSLog("[Stash] history cleanup failed: \(error.localizedDescription)")
+                }
             }
         }
         RunLoop.main.add(timer, forMode: .common)
