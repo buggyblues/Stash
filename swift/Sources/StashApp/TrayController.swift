@@ -1,5 +1,6 @@
 import AppKit
 import StashCore
+import StashUI
 
 /// The menu bar item.
 public final class TrayController: NSObject, NSMenuDelegate {
@@ -153,8 +154,9 @@ public final class TrayController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// A template image of a clipboard for the menu bar.
+    /// Preserve the original menu bar artwork at standard and Retina resolutions.
     static func trayImage() -> NSImage {
+        if let icon = AppBrandImages.menuBarIcon { return icon }
         let image = NSImage(size: NSSize(width: 18, height: 18))
         image.lockFocus()
 

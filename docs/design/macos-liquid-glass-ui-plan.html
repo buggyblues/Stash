@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stash · macOS 最新设计规范 + Liquid Glass 改造方案</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display&family=Outfit:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#f7f5f0;
+  --card:#ffffff;
+  --line:#e9e3d6;
+  --line-soft:#f0ebe0;
+  --ink:#14171e;
+  --ink-2:#3a4256;
+  --muted:#7c7a72;
+  --accent:#c97b3f;
+  --accent-soft:rgba(201,123,63,.08);
+  --accent-mid:rgba(201,123,63,.16);
+  --good:#2f6f5e;
+  --warn:#b06367;
+  --radius:14px;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{
+  margin:0;background:var(--bg);color:var(--ink);
+  font-family:'Outfit','Noto Sans SC',sans-serif;
+  font-size:14.5px;line-height:1.62;
+  background-image:radial-gradient(1200px 500px at 12% -8%,rgba(201,123,63,.07),transparent 60%),
+                   radial-gradient(900px 420px at 92% 4%,rgba(47,111,94,.06),transparent 62%);
+}
+h1,h2,h3{font-family:'DM Serif Display','Noto Sans SC',serif;font-weight:400;letter-spacing:-.01em;color:var(--ink)}
+h1{font-size:33px;line-height:1.28;margin:0 0 14px}
+h2{font-size:24px;margin:0 0 8px}
+h3{font-size:17.5px;margin:0 0 8px}
+p{margin:0 0 10px}
+code,.mono{font-family:'JetBrains Mono',monospace;font-size:.86em;background:var(--accent-soft);color:#8a5326;padding:1.5px 6px;border-radius:5px;white-space:nowrap}
+.wrap{max-width:1080px;margin:0 auto;padding:54px 26px 80px}
+section{margin-top:52px}
+.lede{font-size:16px;color:var(--ink-2);max-width:74ch}
+.muted{color:var(--muted)}
+.small{font-size:13px}
+.eyebrow{font-size:11.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--accent);font-weight:600;margin:0 0 10px;font-family:'Outfit','Noto Sans SC',sans-serif}
+.rule{height:1px;background:var(--line);margin:0}
+
+/* hero */
+.hero{padding-bottom:30px;border-bottom:1px solid var(--line)}
+.facts{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:26px}
+.fact{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px}
+.fact dt{font-size:11.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);margin:0 0 6px}
+.fact dd{margin:0;font-size:14px;color:var(--ink-2)}
+.fact dd b{color:var(--ink);font-weight:600}
+
+/* cards */
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:20px 22px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.pain{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:17px 19px}
+.pain .n{font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--muted);display:block;margin-bottom:6px}
+.pain p{margin:0;font-size:13.4px;color:var(--ink-2)}
+.pain .sev{display:inline-block;margin-top:10px;font-size:11.5px;padding:2px 9px;border-radius:999px;font-weight:500}
+.sev-h{background:rgba(176,99,103,.13);color:#8f4a4e}
+.sev-m{background:rgba(201,123,63,.14);color:#8a5326}
+
+/* table */
+.tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{width:100%;min-width:680px;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;font-size:13.4px}
+th,td{text-align:left;padding:11px 14px;border-bottom:1px solid var(--line-soft);vertical-align:top}
+th{background:#fdfcfa;font-weight:600;color:var(--ink);font-size:12.5px;letter-spacing:.02em}
+tr:last-child td{border-bottom:none}
+th:first-child,td:first-child,th:last-child,td:last-child{white-space:nowrap}
+td code{white-space:normal;word-break:break-word}
+td.now{color:var(--muted)}
+td.now code{background:#f1efe9;color:#6f6c63}
+.badge{display:inline-block;font-size:11px;padding:1.5px 8px;border-radius:999px;font-weight:500;white-space:nowrap}
+.b-bad{background:rgba(176,99,103,.14);color:#8f4a4e}
+.b-mid{background:rgba(201,123,63,.15);color:#8a5326}
+.b-ok{background:rgba(47,111,94,.14);color:#2f6f5e}
+
+/* timeline */
+.tl{list-style:none;padding:0;margin:0;position:relative}
+.tl:before{content:"";position:absolute;left:7px;top:8px;bottom:8px;width:2px;background:var(--accent);opacity:.3}
+.tl li{position:relative;padding:0 0 22px 30px}
+.tl li:before{content:"";position:absolute;left:0;top:5px;width:14px;height:14px;border-radius:50%;background:var(--bg);border:2px solid var(--accent)}
+.tl li.now:before{background:var(--accent)}
+.tl .when{font-family:'JetBrains Mono',monospace;font-size:11.5px;color:var(--accent);letter-spacing:.03em}
+.tl h4{margin:3px 0 5px;font-size:15px;font-weight:600;font-family:'Outfit','Noto Sans SC',sans-serif}
+.tl p{margin:0;font-size:13.4px;color:var(--ink-2)}
+
+/* layer diagram */
+.layers{display:grid;gap:12px}
+.layer{border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;background:var(--card)}
+.layer.glass{background:linear-gradient(135deg,rgba(255,255,255,.9),rgba(240,246,255,.72));border-color:rgba(140,170,210,.42);box-shadow:inset 0 1px 0 rgba(255,255,255,.9),0 2px 10px rgba(30,50,90,.07)}
+.layer .lt{font-size:11.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:0 0 8px}
+.layer.glass .lt{color:#3a6ea8}
+.chips{display:flex;flex-wrap:wrap;gap:7px}
+.chip{font-size:12.5px;padding:4px 11px;border-radius:999px;background:#f3f1ea;color:var(--ink-2);border:1px solid var(--line)}
+.chip.g{background:linear-gradient(180deg,rgba(255,255,255,.95),rgba(232,240,252,.85));border-color:rgba(140,170,210,.45);color:#2f5688;box-shadow:inset 0 1px 0 rgba(255,255,255,.9)}
+.chip.no{background:rgba(176,99,103,.1);border-color:rgba(176,99,103,.28);color:#8f4a4e}
+
+/* mock window */
+.stage{position:relative;border-radius:18px;overflow:hidden;padding:34px 26px;min-height:340px;
+  background:
+    radial-gradient(600px 340px at 12% 8%,#f7b267 0%,transparent 55%),
+    radial-gradient(520px 380px at 88% 12%,#7a5cff 0%,transparent 58%),
+    radial-gradient(700px 400px at 62% 100%,#2fb6a8 0%,transparent 60%),
+    linear-gradient(140deg,#2b3a6b,#1b2447);
+  box-shadow:0 18px 40px -12px rgba(20,30,60,.35)}
+.win{background:rgba(255,255,255,.28);backdrop-filter:blur(3px);border-radius:13px;padding:9px;box-shadow:0 22px 48px -14px rgba(10,18,45,.55);border:.5px solid rgba(255,255,255,.35)}
+.win.old{opacity:.92}
+.glassbar{background:rgba(255,255,255,.55);backdrop-filter:blur(22px) saturate(1.9);border-radius:9px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),inset 0 0 0 .5px rgba(255,255,255,.5);padding:7px 10px;display:flex;align-items:center;gap:8px}
+.solidbar{background:#fbfbfd;border-radius:9px;padding:7px 10px;display:flex;align-items:center;gap:8px;box-shadow:0 1px 2px rgba(0,0,0,.09)}
+.tl-lights{display:flex;gap:6px;margin-right:3px}
+.tl-lights i{width:10px;height:10px;border-radius:50%;display:block}
+.tl-lights i:nth-child(1){background:#ff5f57}.tl-lights i:nth-child(2){background:#febc2e}.tl-lights i:nth-child(3){background:#28c840}
+.wtitle{font-size:12.5px;font-weight:600;color:#14171e;letter-spacing:.01em}
+.seg{display:flex;background:rgba(120,130,150,.16);border-radius:7px;padding:2px;gap:2px}
+.seg span{font-size:11px;padding:2.5px 9px;border-radius:5px;color:#3a4256}
+.seg span.on{background:rgba(255,255,255,.95);color:#14171e;font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.1)}
+.gsearch{margin-left:auto;display:flex;align-items:center;gap:5px;background:rgba(255,255,255,.7);border-radius:7px;padding:3px 9px;font-size:11px;color:#6b6b6b;min-width:118px}
+.gsearch svg{width:11px;height:11px;flex:none}
+.gicon{width:22px;height:22px;border-radius:6px;background:rgba(255,255,255,.62);display:flex;align-items:center;justify-content:center;flex:none}
+.gicon svg{width:12px;height:12px;color:#3a4256}
+.oldrow{background:#fff;border-radius:7px;padding:6px 9px;margin-top:5px;font-size:11.5px;color:#2c3040;box-shadow:0 1px 1px rgba(0,0,0,.05)}
+.oldrow.sel{background:#d7e6ff;box-shadow:none}
+.newrow{background:rgba(255,255,255,.72);backdrop-filter:blur(8px);border-radius:7px;padding:6px 9px;margin-top:4px;font-size:11.5px;color:#222634}
+.newrow.sel{background:rgba(58,120,220,.9);color:#fff}
+.newrow .meta{font-size:9.5px;color:#8b8f9c;margin-top:2px}
+.newrow.sel .meta{color:rgba(255,255,255,.75)}
+.cols{display:grid;grid-template-columns:118px 1fr 132px;gap:7px;margin-top:8px}
+.cols-settings{grid-template-columns:110px 1fr}
+.gside{background:rgba(255,255,255,.52);backdrop-filter:blur(22px) saturate(1.9);border-radius:9px;padding:8px 7px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.8),inset 0 0 0 .5px rgba(255,255,255,.45)}
+.gside .grp{font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:#6b7280;margin:0 0 5px 4px}
+.gside .it{font-size:11px;color:#2c3040;padding:3px 7px;border-radius:5px;display:flex;gap:5px;align-items:center}
+.gside .it.on{background:rgba(58,120,220,.88);color:#fff;font-weight:600}
+.gside .it svg{width:11px;height:11px;flex:none;opacity:.8}
+.gcontent{background:rgba(255,255,255,.42);backdrop-filter:blur(16px) saturate(1.5);border-radius:9px;padding:7px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.6)}
+.ginsp{background:rgba(255,255,255,.52);backdrop-filter:blur(22px) saturate(1.9);border-radius:9px;padding:8px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.8),inset 0 0 0 .5px rgba(255,255,255,.45)}
+.ginsp .lbl{font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:#6b7280;margin-bottom:5px}
+.codeblock{background:rgba(24,28,44,.86);border-radius:6px;padding:7px 8px;font-family:'JetBrains Mono',monospace;font-size:9.5px;line-height:1.55;color:#dfe4f2}
+.codeblock .k{color:#8fb8ff}.codeblock .s{color:#8ddba0}.codeblock .c{color:#7d8296}
+.caption{font-size:12.5px;color:var(--muted);margin-top:9px}
+.caption b{color:var(--ink-2);font-weight:600}
+.stage .caption{color:rgba(255,255,255,.74)}
+.stage .caption b{color:#fff}
+.col-head{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:14px}
+.col-head .t{font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
+
+/* stat bars */
+.bench{display:grid;grid-template-columns:150px 1fr 56px;gap:12px;align-items:center;padding:7px 0;border-bottom:1px solid var(--line-soft)}
+.bench:last-child{border-bottom:none}
+.bench-label{font-size:13px;color:var(--ink-2)}
+.bench-track{height:14px;background:var(--line-soft);border-radius:7px;overflow:hidden}
+.bench-fill{height:100%;border-radius:7px;background:linear-gradient(90deg,var(--accent),#e0a074)}
+.bench-val{font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--muted);text-align:right}
+
+/* phase list */
+.phases{list-style:none;padding:0;margin:0;counter-reset:ph}
+.phases li{counter-increment:ph;position:relative;padding:0 0 20px 46px;border-left:2px solid var(--line);margin-left:13px}
+.phases li:last-child{border-left-color:transparent;padding-bottom:0}
+.phases li:before{content:counter(ph,decimal-leading-zero);position:absolute;left:-14px;top:-2px;width:26px;height:26px;border-radius:50%;
+  background:var(--bg);border:2px solid var(--accent);color:var(--accent);font-family:'JetBrains Mono',monospace;font-size:11px;
+  display:flex;align-items:center;justify-content:center;font-weight:500}
+.phases h4{margin:0 0 4px;font-size:15px;font-weight:600;font-family:'Outfit','Noto Sans SC',sans-serif}
+.phases p{margin:0;font-size:13.4px;color:var(--ink-2)}
+.phases .tag{display:inline-block;margin-top:7px;font-size:11.5px;background:var(--accent-soft);color:#8a5326;padding:2px 9px;border-radius:999px}
+
+ol.q{counter-reset:qq;list-style:none;padding:0;margin:0}
+ol.q li{counter-increment:qq;position:relative;padding:13px 0 13px 34px;border-bottom:1px solid var(--line-soft)}
+ol.q li:last-child{border-bottom:none}
+ol.q li:before{content:"Q" counter(qq);position:absolute;left:0;top:14px;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--accent);font-weight:500}
+ol.q b{display:block;margin-bottom:3px;font-size:14px;font-weight:600}
+ol.q p{margin:0;font-size:13.4px;color:var(--ink-2)}
+
+.note{background:var(--accent-soft);border:1px solid rgba(201,123,63,.25);border-radius:var(--radius);padding:15px 18px;font-size:13.6px;color:#6d4a28}
+.note b{color:#8a5326}
+.foot{margin-top:56px;padding-top:20px;border-top:1px solid var(--line);font-size:12.5px;color:var(--muted)}
+
+@media (max-width:900px){
+  .facts,.grid2,.grid3,.col-head{grid-template-columns:1fr}
+  .cols{grid-template-columns:82px 1fr 100px;gap:6px}
+  .cols-settings{grid-template-columns:96px 1fr}
+  .stage{padding:24px 16px}
+  .win{padding:7px}
+  .gside{padding:7px 5px}
+  .gside .it{font-size:10.5px;padding:3px 5px}
+  .newrow{font-size:10.5px;padding:5px 7px}
+  .wrap{padding:38px 18px 60px}
+  h1{font-size:27px}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <p class="eyebrow">Stash · 界面现代化改造提案</p>
+  <h1>把 Stash 的界面换成<br>苹果 2026 年的 macOS 语言</h1>
+  <p class="lede">当前 Swift 原生版把整个界面手绘了出来——没有一处系统容器、没有一寸真玻璃、没有一个系统语义色。这次改造的目标不是「加一层毛玻璃」，而是把界面交还给系统：用 <code>NavigationSplitView</code>、<code>Toolbar</code>、<code>List</code>、<code>Form</code> 这些原生容器重建骨架，用真正的 <code>Liquid Glass</code> 只覆盖控制层，用语义色与系统字号接管全部细节。</p>
+  <dl class="facts">
+    <div class="fact"><dt>规范基线</dt><dd><b>macOS 26 Tahoe</b> 首发 Liquid Glass；<b>macOS 27 Golden Gate</b>（WWDC26）修正其可读性缺陷</dd></div>
+    <div class="fact"><dt>本机能力</dt><dd>macOS 26.5 · Xcode 26.4.1 · Swift 6.3.1 · SDK 26.4 → <b>macOS 26 玻璃 API 全部可用</b>，macOS 27 API 需降级</dd></div>
+    <div class="fact"><dt>改造面</dt><dd>SwiftUI 界面层 <b>27 个文件</b> + AppKit 应用层 <b>约 10 个文件</b>，约 <b>40 个</b>受影响</dd></div>
+  </dl>
+</header>
+
+<section>
+  <p class="eyebrow">01 · 现状诊断</p>
+  <h2>问题不在配色，在「手绘」</h2>
+  <p class="lede small" style="margin-bottom:20px">代码审计结论：整个 <code>swift/Sources</code> 目录中 <code>glassEffect</code>、<code>GlassEffectContainer</code>、<code>NSGlassEffectView</code>、<code>.regularMaterial</code> 的命中数为 <b>0</b>。所有表面都是 <code>Color(white: 0.11)</code> 这类手写中性灰加 1px 描边拼出来的，与苹果近两年的设计语言没有交集。</p>
+  <div class="grid3">
+    <div class="pain"><span class="n">01 / 结构</span><p>主面板 header、设置 sidebar、筛选栏、卡片全是 <code>HStack</code> + <code>Button</code> 手绘。没有 <code>NavigationSplitView</code>、<code>Toolbar</code>、<code>List(selection:)</code>、<code>.searchable</code>、<code>Form(.grouped)</code>。</p><span class="sev sev-h">结构性问题</span></div>
+    <div class="pain"><span class="n">02 / 材质</span><p>零玻璃。窗口虽是 <code>isOpaque=false</code>，但内容用实色 <code>theme.card</code> 铺满，透明通道形同虚设。桌面小组件实为不透明方块。</p><span class="sev sev-h">视觉不符</span></div>
+    <div class="pain"><span class="n">03 / 色彩</span><p><code>StashTheme</code> 自算 HSL、自写六档灰阶，不接系统语义色。因此不跟随「增强对比度」「降低透明度」，也不跟随用户的系统强调色。</p><span class="sev sev-h">无障碍缺口</span></div>
+    <div class="pain"><span class="n">04 / 排版</span><p>字号写死 9 / 10 / 11 / 12pt，控件高度写死 20 / 26 / 30px。HIG 规定正文 13pt、下限 10pt，控件用 <code>.controlSize</code> 而非硬编码。</p><span class="sev sev-h">违反规范</span></div>
+    <div class="pain"><span class="n">05 / 圆角</span><p><code>RoundedRectangle(cornerRadius: 6/7/8/12)</code> 遍布全库，无一处 concentric。嵌套容器圆角不匹配，正是 HIG 点名的「pinched / flared」失真。</p><span class="sev sev-m">一致性</span></div>
+    <div class="pain"><span class="n">06 / 菜单栏</span><p>菜单只有「退出 / 编辑 / 视图」三项。面板的打开设置、切筛选、切预览等命令只活在键盘监听里，菜单栏无入口——违反「每个工具栏命令都必须在菜单栏存在」。</p><span class="sev sev-m">功能可达性</span></div>
+  </div>
+</section>
+
+<section>
+  <p class="eyebrow">02 · 规范基线</p>
+  <h2>两代规范叠加，规则并不相同</h2>
+  <ol class="tl">
+    <li class="now">
+      <span class="when">2025 · WWDC25 → macOS 26 Tahoe</span>
+      <h4>Liquid Glass 首发</h4>
+      <p>玻璃化全面进入 macOS：浮动侧栏、玻璃工具栏分组、滚动边缘效果、更大的同心圆角、新增 <code>extraLarge</code> 控件尺寸、SF Symbols 7 与 Icon Composer 分层图标。HIG 同期确立核心分层：<b>玻璃属于「控制与导航层」，浮在「内容层」之上</b>。</p>
+    </li>
+    <li>
+      <span class="when">2025 · HIG 更新（9 月 / 12 月）</span>
+      <h4>材质、工具栏、按钮、色彩四页为玻璃重写</h4>
+      <p>2025 年系统色重新调校以适配玻璃；排版新增「强调字重」列。菜单图标进入「每项都有」的阶段。</p>
+    </li>
+    <li class="now">
+      <span class="when">2026 · WWDC26 → macOS 27 Golden Gate</span>
+      <h4>对 Tahoe 的纠偏</h4>
+      <p>玻璃在复杂高对比背景上文字难读是 Tahoe 的主要问题，本代直接修正。同时：侧栏重新贴边、取消浮动留白；工具栏与标题栏统一；菜单图标默认改为<b>仅关键动作给图标</b>；新增<b>玻璃透明度滑杆</b>（全不透明 → 全透明）；<code>.interactive()</code> 改为针对指针调优；新增 <code>cornerConfiguration</code> 与 <code>.containerConcentric</code>。</p>
+    </li>
+    <li>
+      <span class="when">2026 · 9 月</span>
+      <h4>Layout 页更新</h4>
+      <p>改为反映当前最佳实践：滚动边缘在自由浮动文本（如窗口标题）覆盖内容时自动解析为 <b>hard</b>。</p>
+    </li>
+  </ol>
+</section>
+
+<section>
+  <p class="eyebrow">03 · 核心原则</p>
+  <h2>玻璃只放控制层，内容层一律不碰</h2>
+  <p class="lede small" style="margin-bottom:18px">这是整个改造里最容易被做错、也最需要先对齐的一条：HIG 明确「不要在内容层使用 Liquid Glass」。把列表行、卡片、背景全刷成玻璃，恰好是 macOS 26 发布时被批评最集中的做法，也是本机在 27 代修正掉的问题。</p>
+  <div class="layers">
+    <div class="layer glass">
+      <p class="lt">控制层 · 允许玻璃</p>
+      <div class="chips">
+        <span class="chip g">工具栏 Toolbar</span>
+        <span class="chip g">侧栏 Sidebar</span>
+        <span class="chip g">检查器 Inspector</span>
+        <span class="chip g">菜单栏 / 弹出菜单</span>
+        <span class="chip g">浮出控件：标签选择器 / 提示条 / 队列条</span>
+        <span class="chip g">拖拽中的滑块与开关（唯一的内容层例外）</span>
+      </div>
+    </div>
+    <div class="layer">
+      <p class="lt">内容层 · 禁止玻璃</p>
+      <div class="chips">
+        <span class="chip no">列表行 / 卡片 / 背景</span>
+        <span class="chip">改用 Material（<code>.regularMaterial</code>）</span>
+        <span class="chip">语义背景色 <code>windowBackgroundColor</code></span>
+        <span class="chip">语义文字色 <code>labelColor</code> / <code>secondaryLabelColor</code> / <code>tertiaryLabelColor</code></span>
+      </div>
+    </div>
+    <div class="layer">
+      <p class="lt">三条硬约束</p>
+      <div class="chips">
+        <span class="chip">玻璃不得叠玻璃：上层用填充 / 透明 / vibrancy</span>
+        <span class="chip">相邻玻璃必须放进同一个 <code>GlassEffectContainer</code></span>
+        <span class="chip"><code>Glass.clear</code> 仅用于富媒体之上，且需 35% 暗色遮罩</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <p class="eyebrow">04 · 目标线框</p>
+  <h2>主面板：从手绘 header 到真玻璃工具栏</h2>
+  <div class="col-head">
+    <div class="t">现状 · 全部手绘实色</div>
+    <div class="t">目标 · 系统容器 + 真玻璃</div>
+  </div>
+  <div class="stage">
+    <div class="grid2">
+      <div>
+        <div class="win old">
+          <div class="solidbar">
+            <span class="tl-lights"><i></i><i></i><i></i></span>
+            <span class="seg"><span class="on">剪贴板</span><span>模板</span></span>
+            <span class="gsearch">搜索剪贴板</span>
+          </div>
+          <div class="solidbar" style="margin-top:7px;border-radius:9px 9px 0 0">
+            <span class="seg"><span class="on">全部</span><span>☆ 收藏</span><span>⇅ 用量</span><span># 标签</span></span>
+          </div>
+          <div style="background:#f4f4f6;border-radius:0 0 9px 9px;padding:8px">
+            <div class="oldrow sel">第一条剪贴板内容<span style="float:right;color:#2b6fd8">▍</span></div>
+            <div class="oldrow">第二条剪贴板内容</div>
+            <div class="oldrow">第三条剪贴板内容</div>
+            <div class="oldrow">第四条剪贴板内容</div>
+          </div>
+        </div>
+        <p class="caption"><b>问题：</b>顶部是自绘的实色条 + 自绘分段控件 + 自绘搜索框；筛选与标签是手绘药丸；选中态是自绘蓝色胶囊；没有系统滚动边缘，分隔线是手画的。</p>
+      </div>
+      <div>
+        <div class="win">
+          <div class="glassbar">
+            <span class="tl-lights"><i></i><i></i><i></i></span>
+            <span class="wtitle">剪贴板</span>
+            <span class="seg"><span class="on">列表</span><span>卡片</span></span>
+            <span class="gsearch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>搜索</span>
+            <span class="gicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M7 12h10M10 18h4"/></svg></span>
+            <span class="gicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></span>
+          </div>
+          <div class="cols">
+            <div class="gside">
+              <p class="grp">筛选</p>
+              <div class="it on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>全部</div>
+              <div class="it"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3 2.5 5.5L20 10l-4.5 3.5L16 20l-4-3-4 3 1.5-6.5L5 10l5.5-1.5Z"/></svg>收藏</div>
+              <p class="grp" style="margin-top:9px">标签</p>
+              <div class="it"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12V5a2 2 0 0 1 2-2h7l9 9-9 9-9-9Z"/></svg>工作</div>
+              <div class="it"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12V5a2 2 0 0 1 2-2h7l9 9-9 9-9-9Z"/></svg>代码片段</div>
+            </div>
+            <div class="gcontent">
+              <div class="newrow sel">第一条剪贴板内容<div class="meta">来自 Xcode · 2 分钟前</div></div>
+              <div class="newrow">第二条剪贴板内容<div class="meta">来自 Safari · 5 分钟前</div></div>
+              <div class="newrow">第三条剪贴板内容</div>
+              <div class="newrow">第四条剪贴板内容</div>
+            </div>
+            <div class="ginsp">
+              <p class="lbl">预览</p>
+              <div class="codeblock"><span class="k">func</span> greet() {<br>&nbsp;&nbsp;<span class="k">let</span> name = <span class="s">"Stash"</span><br>&nbsp;&nbsp;<span class="c">// 滚动边缘 hard</span><br>}</div>
+            </div>
+          </div>
+        </div>
+        <p class="caption"><b>要点：</b>工具栏、侧栏、检查器三层玻璃彼此独立采样，互不叠加；列表用系统 <code>List</code> 的 inset 样式与系统选中色；标题「剪贴板」不满 15 字、非 app 名。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <p class="eyebrow">05 · 其余界面</p>
+  <h2>设置窗口与桌面小组件</h2>
+  <div class="grid2">
+    <div>
+      <div class="stage" style="min-height:300px;padding:26px 20px">
+        <div class="win">
+          <div class="glassbar">
+            <span class="tl-lights"><i></i><i></i><i></i></span>
+            <span class="wtitle">设置</span>
+          </div>
+          <div class="cols cols-settings">
+            <div class="gside">
+              <div class="it on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>通用</div>
+              <div class="it"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M7 13h10"/></svg>快捷键</div>
+              <div class="it"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></svg>小组件</div>
+              <div class="it"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 16a4 4 0 0 1 .6-8A5.5 5.5 0 0 1 17 7.5 3.5 3.5 0 0 1 18 16Z"/></svg>同步</div>
+              <div class="it"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 4 7v5c0 5 3.5 8 8 9 4.5-1 8-4 8-9V7Z"/></svg>隐私</div>
+              <div class="it"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3a9 9 0 1 0 0 18 2 2 0 0 0 0-4 2 2 0 0 1 0-4h2a5 5 0 0 0 0-10Z"/></svg>外观</div>
+            </div>
+            <div class="gcontent" style="min-height:176px">
+              <p class="lbl" style="font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:#6b7280;margin-bottom:6px">通用</p>
+              <div class="newrow" style="margin-top:0">启动时显示面板<div class="meta">关闭</div></div>
+              <div class="newrow">面板位置<div class="meta">居中 / 侧边 / 底部</div></div>
+              <div class="newrow">保留上限<div class="meta">500 条</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p class="caption"><b>设置窗口：</b>迁到 SwiftUI <code>Settings</code> 场景，<code>NavigationSplitView</code> 玻璃侧栏 + <code>Form(.grouped)</code> 分组表单，菜单栏出现「Stash ▸ 设置… ⌘,」。</p>
+    </div>
+    <div>
+      <div class="stage" style="min-height:300px;padding:26px 20px">
+        <div class="win" style="width:238px;margin:0 auto;background:rgba(255,255,255,.24)">
+          <div class="ginsp" style="border-radius:13px;padding:9px;min-height:118px">
+            <div style="display:flex;align-items:center;gap:6px;padding:2px 4px 7px;border-bottom:.5px solid rgba(255,255,255,.5)">
+              <span style="font-size:11px;font-weight:600;color:#14171e">Stash</span>
+              <span class="gicon" style="margin-left:auto;width:18px;height:18px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5M9 3h6l1 6 4 3-3 4H7l-3-4 4-3Z"/></svg></span>
+            </div>
+            <div class="newrow" style="margin-top:6px;font-size:10.5px">⌃1&nbsp; 一条剪贴板内容</div>
+            <div class="newrow" style="font-size:10.5px">⌃2&nbsp; 另一条内容</div>
+            <div class="newrow" style="font-size:10.5px">⌃3&nbsp; 第三条内容</div>
+          </div>
+        </div>
+      </div>
+      <p class="caption"><b>小组件：</b>外框改 <code>NSGlassEffectView</code>（或 SwiftUI <code>.glassEffect</code>），内容层用 Material；拖拽区保留在玻璃标题条上。</p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <p class="eyebrow">06 · 改动清单</p>
+  <h2>按模块拆开，每一项都可单独验收</h2>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th style="width:16%">模块</th><th style="width:40%">改动</th><th>关键 API</th><th style="width:9%">文件数</th></tr></thead>    <tbody>
+      <tr><td><b>设计令牌</b></td><td>新增 <code>DesignTokens</code>，把 <code>StashTheme</code> 的手写灰阶替换为系统语义色；正文改用系统 text style</td><td><code>Color(nsColor: .labelColor)</code>、<code>.secondary</code>、<code>.controlBackgroundColor</code>、<code>Font.body</code></td><td>2</td></tr>
+      <tr><td><b>玻璃封装</b></td><td>新增 <code>GlassSurface</code> 视图，<code>#available(macOS 26, *)</code> 内用 <code>.glassEffect</code>，回退 <code>.regularMaterial</code></td><td><code>glassEffect</code>、<code>GlassEffectContainer</code>、<code>Glass.regular</code></td><td>2</td></tr>
+      <tr><td><b>主面板</b></td><td>手绘 header → 玻璃工具栏；筛选药丸 → 玻璃侧栏；列表 → 系统 <code>List</code>；预览 → <code>.inspector</code></td><td><code>NavigationSplitView</code>、<code>.toolbar</code>、<code>.searchable</code>、<code>.inspector</code></td><td>6</td></tr>
+      <tr><td><b>设置窗口</b></td><td>手绘侧栏 → <code>Settings</code> 场景 + <code>Form(.grouped)</code>；控件换系统样式</td><td><code>Settings</code>、<code>Form</code>、<code>.formStyle(.grouped)</code></td><td>3</td></tr>
+      <tr><td><b>菜单栏</b></td><td>补齐「设置… ⌘,」「查找 ⌘F」「面板布局」「显示筛选/预览」等命令，全部带上快捷键</td><td><code>CommandMenu</code>、<code>CommandGroup</code>、<code>NSMenuItem.preferredImageVisibility</code></td><td>2</td></tr>
+      <tr><td><b>小组件</b></td><td>实色外框 → 玻璃外框；行高与字号提到系统下限</td><td><code>NSGlassEffectView</code>、<code>.glassEffect(in: .rect(cornerRadius:))</code></td><td>1</td></tr>
+      <tr><td><b>新手引导</b></td><td>自绘按钮 → <code>.glassProminent</code> 主操作；正文 13pt；玻璃步骤条</td><td><code>.buttonStyle(.glassProminent)</code>、<code>.controlSize</code></td><td>1</td></tr>
+      <tr><td><b>交互与无障碍</b></td><td>失焦玻璃后退、key/non-key 选中色、Reduce Motion / Increase Contrast / Reduce Transparency</td><td><code>@Environment(\.appearsActive)</code>、<code>accessibilityReduceMotion</code>、<code>accessibilityIncreaseContrast</code></td><td>5</td></tr>
+      <tr><td><b>滚动与边缘</b></td><td>手绘分隔线 → 滚动边缘效果；固定表头用 hard</td><td><code>.scrollEdgeEffectStyle</code>、<code>.safeAreaBar</code></td><td>3</td></tr>
+      <tr><td><b>图标与动效</b></td><td>分层图标（Icon Composer）；<code>symbolEffect</code> 按用途收敛</td><td>Icon Composer、<code>.symbolEffect</code></td><td>2</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section>
+  <p class="eyebrow">07 · 分期</p>
+  <h2>四个阶段，每期结束都能出包</h2>
+  <ol class="phases">
+    <li>
+      <h4>地基：语义色 + 玻璃封装 + 最低版本</h4>
+      <p>先落 <code>DesignTokens</code> 与 <code>GlassSurface</code>，把部署目标与可用性门控定下来。改完这一期，界面观感变化不大，但后续所有改造都站在系统语义上，不再是补丁。</p>
+      <span class="tag">swift/StashUI/Theme · 新增 2 文件</span>
+    </li>
+    <li>
+      <h4>骨架：面板与设置窗口换成系统容器</h4>
+      <p>面板改 <code>NavigationSplitView</code> + 工具栏 + <code>.searchable</code> + <code>.inspector</code>；设置窗口迁 <code>Settings</code> 场景。这是结构改动最大的一期，也是「像不像 macOS」的决定性一期。</p>
+      <span class="tag">Panel/ Settings/ 约 9 文件 + AppDelegate</span>
+    </li>
+    <li>
+      <h4>玻璃：控制层铺材质</h4>
+      <p>工具栏、侧栏、检查器、标签选择器、提示条、队列条、小组件外框全部落到真玻璃，统一收进 <code>GlassEffectContainer</code>，杜绝玻璃叠玻璃。内容层保持 Material 不动。</p>
+      <span class="tag">CommonViews · WidgetView · PreviewPanelView</span>
+    </li>
+    <li>
+      <h4>打磨：菜单栏、动效、无障碍与图标</h4>
+      <p>补齐菜单栏命令与快捷键；接 <code>appearsActive</code> 与三类无障碍开关；滚动边缘效果；Icon Composer 分层图标。最后做四态截图验收（浅色 / 深色 / 增强对比度 / 降低透明度）。</p>
+      <span class="tag">MainMenuBuilder · 全局</span>
+    </li>
+  </ol>
+</section>
+
+<section>
+  <p class="eyebrow">08 · 待确认</p>
+  <h2>需要你拍板的四件事</h2>
+  <ol class="q">
+    <li><b>改哪一套 UI？</b><p>Swift 原生版（<code>swift/</code>）能拿到真正的 Liquid Glass——折射、高光、随内容自适应、系统无障碍开关全免费。Electron 版（<code>src/renderer/</code>）只能用 CSS 仿一层模糊，拿不到折射，也拿不到系统的降低透明度支持。推荐主攻 Swift 版。</p></li>
+    <li><b>最低系统版本怎么定？</b><p>现在是 macOS 12，而玻璃 API 需要 macOS 26。提到 macOS 15 是稳妥选择：玻璃用 <code>#available</code> 门控，15/26 以下自动回退 Material，视觉基本无撕裂。把门槛提到 26 则玻璃最纯净，但放弃全部老用户。</p></li>
+    <li><b>面板要不要改成三栏？</b><p>目标线框里，筛选与标签从顶部横条移进了左侧玻璃侧栏，主区变成「侧栏 + 列表 + 检查器」三栏，更接近 Mail / 系统设置。代价是面板更宽（建议 760–820pt），面板也从「紧凑浮层」变成「小型三栏窗口」。若想维持现有紧凑度，可以只做换皮不改结构。</p></li>
+    <li><b>要不要迁到 SwiftUI App 生命周期？</b><p>现在的 <code>AppDelegate</code> + 手工 <code>MainMenuBuilder</code> 拿不到场景级的工具栏与 Settings 能力。迁到 <code>App</code> / <code>WindowGroup</code> / <code>Settings</code> 场景是拿到系统级行为的正规路径，但要动应用层的生命周期代码，回归面比纯 UI 大。</p></li>
+  </ol>
+</section>
+
+<section>
+  <p class="note">
+    <b>一句话结论：</b>Stash 现在的界面不是「风格偏旧」，而是整个用错了范式——手绘的控件不会因为换个颜色就变成 macOS。要拿到 2026 年的设计语言，代价是重建容器结构（<code>NavigationSplitView</code> / <code>Toolbar</code> / <code>List</code> / <code>Form</code>），而不是加一层 <code>backdrop-filter</code>。工作量的重心在结构，不在材质。
+  </p>
+</section>
+
+<div class="foot">
+  规范依据：Apple HIG（materials / toolbars / sidebars / lists-and-tables / color / typography / layout / windows）、WWDC25 219 · 310 · 323 · 356、WWDC26 269 · 289 · 292。代码审计基于 <code>swift/Sources/StashUI</code>（27 文件）与 <code>swift/Sources/StashApp</code>（约 10 文件）。<br>
+  本机环境：macOS 26.5 (25F71) · Xcode 26.4.1 · Swift 6.3.1 · SDK 26.4。
+</div>
+
+</div>
+</body>
+</html>

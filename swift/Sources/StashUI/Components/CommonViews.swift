@@ -202,17 +202,9 @@ public struct AppLogoView: View {
         self.size = size
     }
 
-    static var iconURL: URL? {
-        let packaged = Bundle.main.resourceURL?.appendingPathComponent("Stash_StashUI.bundle/Resources/icon.png")
-        if let packaged, FileManager.default.fileExists(atPath: packaged.path) { return packaged }
-        guard Bundle.main.bundleURL.pathExtension != "app" else { return nil }
-        return Bundle.module.url(forResource: "icon", withExtension: "png", subdirectory: "Resources")
-    }
-
     public var body: some View {
         Group {
-            if let url = Self.iconURL,
-               let image = NSImage(contentsOf: url) {
+            if let image = AppBrandImages.logo {
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
