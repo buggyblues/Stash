@@ -35,9 +35,9 @@ public final class TrayController: NSObject, NSMenuDelegate {
         self.statusItem = statusItem
     }
 
-    /// Rebuilds the menu, e.g. after the language changed.
+    /// The next right-click reads the latest summaries and login-item state.
     public func refresh() {
-        menu = buildMenu()
+        menu = nil
     }
 
     public func setLanguage(_ language: AppLanguage) {
@@ -57,7 +57,7 @@ public final class TrayController: NSObject, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
 
-        let recentItems = (try? repository.getItems(options: GetItemsOptions(limit: 5))) ?? []
+        let recentItems = (try? repository.getItems(options: GetItemsOptions(limit: 5, includeContent: false))) ?? []
         let prefixSymbol = Self.prefixSymbol(quickPastePrefix)
 
         if !recentItems.isEmpty {
@@ -110,7 +110,7 @@ public final class TrayController: NSObject, NSMenuDelegate {
         }
 
         // A right click opens the freshly built menu.
-        let built = buildMenu()
+        let built = (varLaunchAtLogin == LaunchAtLogin.isEnabled ? menu : nil) ?? buildMenu()
         menu = built
         statusItem?.menu = built
         sender.performClick(nil)

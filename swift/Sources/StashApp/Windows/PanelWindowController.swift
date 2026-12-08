@@ -13,7 +13,6 @@ final class KeyPanel: NSPanel {
 public final class PanelWindowController: NSObject, NSWindowDelegate {
     private var panel: NSPanel!
     private var hostingView: NSHostingView<AnyView>!
-    private var animationTimer: Timer?
 
     private let settings: SettingsStore
     private var previousAppBundleId: String?
@@ -73,7 +72,7 @@ public final class PanelWindowController: NSObject, NSWindowDelegate {
 
     // MARK: - Visibility
 
-    /// Shows the panel, animating it in.
+    /// Orders the panel at its final frame so it is visible and accepts keys immediately.
     public func show() {
         // Remember the application that was focused before we take over.
         if let frontmost = NSWorkspace.shared.frontmostApplication,
@@ -86,66 +85,15 @@ public final class PanelWindowController: NSObject, NSWindowDelegate {
             return
         }
 
-        let target = targetFrame()
-        // The side layout slides in from the right, the other layouts from
-        // the bottom.
-        let slide = settings.layoutMode == .side
-        panel.setFrame(
-            slide ? target.offsetBy(dx: 12, dy: 0) : target.offsetBy(dx: 0, dy: 12),
-            display: true
-        )
-
-        animationTimer?.invalidate()
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            panel.setFrame(target, display: true)
-            panel.alphaValue = 1
-            panel.orderFrontRegardless()
-            onVisibilityChanged?(true)
-            NSApp.activate(ignoringOtherApps: true)
-            panel.makeKeyAndOrderFront(nil)
-            return
-        }
-        panel.alphaValue = 0
+        panel.setFrame(targetFrame(), display: false)
         panel.orderFrontRegardless()
-        onVisibilityChanged?(true)
-        // The panel needs the keyboard, so the app is activated and the panel
-        // becomes its key window.
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
-
-        var step = 0
-        let totalSteps = 10
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            step += 1
-            let progress = min(Double(step) / Double(totalSteps), 1)
-            let eased = 1 - pow(1 - progress, 3)
-
-            self.panel.alphaValue = eased
-            var frame = self.panel.frame
-            if slide {
-                frame.origin.x = target.origin.x + 12 * (1 - eased)
-            } else {
-                frame.origin.y = target.origin.y + 12 * (1 - eased)
-            }
-            self.panel.setFrame(frame, display: true)
-
-            if step >= totalSteps {
-                self.animationTimer?.invalidate()
-                self.animationTimer = nil
-                self.panel.alphaValue = 1
-                self.panel.setFrame(target, display: true)
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        animationTimer = timer
+        onVisibilityChanged?(true)
     }
 
     /// Hides the panel.
     public func hide() {
-        animationTimer?.invalidate()
-        animationTimer = nil
-        panel.alphaValue = 1
         panel.orderOut(nil)
         onVisibilityChanged?(false)
     }

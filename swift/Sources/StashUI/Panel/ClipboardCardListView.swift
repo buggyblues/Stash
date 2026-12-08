@@ -30,13 +30,13 @@ public struct ClipboardCardListView: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: cardGap) {
-                    ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
+                    ForEach(model.indexedItems, id: \.element.id) { index, item in
                         ClipboardCardView(
                             item: item,
                             index: index,
                             isSelected: model.selectedIndex == index,
                             isMultiSelected: model.isItemSelected(item.id),
-                            queuePosition: model.isItemInQueue(item.id) ? model.queuePosition(for: item.id) : 0,
+                            queuePosition: model.queuePosition(for: item.id),
                             model: model,
                             theme: theme,
                             iconStore: iconStore
@@ -50,6 +50,9 @@ public struct ClipboardCardListView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
+            }
+            .onChange(of: model.itemsRevision) { _ in
+                if let item = model.selectedItem { proxy.scrollTo(item.id) }
             }
             .onChange(of: model.selectedIndex) { index in
                 guard model.items.indices.contains(index) else { return }
@@ -144,11 +147,11 @@ struct ClipboardCardView: View {
                 Label(L10n.t("panel.context.delete"), systemImage: Symbols.trash)
             }
         }
-        .task(id: item.id) {
+        .task(id: item.panelPayloadVersion) {
+            contentLoader.set(nil)
             let loaded = await model.loadItemContent(item.id)
-            await MainActor.run {
-                contentLoader.set(loaded)
-            }
+            guard !Task.isCancelled else { return }
+            contentLoader.set(loaded)
         }
     }
 
@@ -320,7 +323,7 @@ struct CardPreviewContent: View {
             case ContentType.color.rawValue:
                 ColorPreviewView(content: content ?? "", theme: theme)
             case ContentType.image.rawValue:
-                ImagePreviewView(content: content ?? "", metadata: item.metadata, theme: theme)
+                ImagePreviewView(content: content ?? "", metadata: item.metadata, theme: theme, cacheKey: item.contentHash)
             default:
                 Text(content ?? item.preview ?? "")
                     .font(.system(size: 10, design: .monospaced))

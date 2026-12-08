@@ -106,6 +106,71 @@ final class SyncRegressionTests: XCTestCase {
         }
     }
 
+    func testLateCaptureSurvivesCheckpointAndSnapshotRotation() throws {
+        try withDirectory { dir in
+            let repo = try makeRepository()
+            let service = sync(repo, dir)
+            let cloud = dir.appendingPathComponent("cloud")
+            for i in 0..<8 {
+                let id = String(i)
+                // Model an asynchronous capture that committed after a newer export.
+                try repo.insertItem(ClipboardItem(id: id, content: id, contentType: "text", contentHash: id,
+                                                   createdAt: 1, updatedAt: 1))
+                service.exportChanges()
+            }
+            let receiver = try makeRepository()
+            let peer = ICloudSync(repository: receiver, syncDirectory: cloud,
+                                  stateURL: dir.appendingPathComponent("peer-state"),
+                                  deviceIdURL: dir.appendingPathComponent("peer-id"))
+            peer.importChanges()
+            XCTAssertEqual(Set(try receiver.getItems().map(\.id)), Set((0..<8).map { String($0) }))
+            XCTAssertEqual(try repo.connection.scalarInt("SELECT COUNT(*) FROM sync_pending_items"), 0)
+        }
+    }
+
+    func testOrderedFlagUpdatesAndReplayDoNotRestarOrRepin() throws {
+        try withDirectory { dir in
+            let repo = try makeRepository()
+            var item = ClipboardItem(id: "same", content: "hello", contentType: "text", contentHash: "hash",
+                                     isFavorite: true, isPinned: true, createdAt: 1, updatedAt: 3)
+            try repo.insertItem(item)
+            let cloud = dir.appendingPathComponent("cloud")
+            try FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: true)
+            func write(_ item: ClipboardItem, suffix: String) throws {
+                let update = SyncChange(operation: "update", item: item, timestamp: item.updatedAt, deviceId: "peer")
+                try JSONEncoder().encode(SyncFile(deviceId: "peer", changes: [update], exportedAt: item.updatedAt))
+                    .write(to: cloud.appendingPathComponent("sync_peer_" + suffix + ".json"))
+            }
+            try write(item, suffix: "2")
+            item.isFavorite = false
+            item.isPinned = false
+            item.updatedAt = 4
+            try write(item, suffix: "1")
+            let service = sync(repo, dir)
+            var calls = 0
+            service.onImported = { calls += 1 }
+            service.importChanges()
+            service.importChanges()
+            let stored = try XCTUnwrap(repo.getItemById(item.id))
+            XCTAssertFalse(stored.isPinned)
+            XCTAssertFalse(stored.isFavorite)
+            XCTAssertEqual(calls, 1)
+        }
+    }
+
+    func testCaughtNestedFailureRollsBackOnlyInnerSavepoint() throws {
+        let repo = try makeRepository()
+        try repo.connection.transaction {
+            try repo.createCategory(id: "keep", name: "first", color: nil)
+            XCTAssertThrowsError(try repo.connection.transaction {
+                try repo.createCategory(id: "drop", name: "inner", color: nil)
+                try repo.createCategory(id: "keep", name: "duplicate", color: nil)
+            })
+            try repo.createCategory(id: "also-keep", name: "last", color: nil)
+        }
+        XCTAssertEqual(Set(try repo.getCategories().map(\.id)), ["keep", "also-keep"])
+    }
+
     func testEncryptionReadsNodeAES256GCMFixtureAndRoundTrips() throws {
         // Produced by the original Node crypto settings: PBKDF2 SHA512 / 100000 / 32-byte key / 16-byte IV.
         let fixture = EncryptedPayload(ciphertext: "mw5bDeCUlyqfbFu12Q+GDUEWg8w59U3L3B6ZkMmYDbGftw==",

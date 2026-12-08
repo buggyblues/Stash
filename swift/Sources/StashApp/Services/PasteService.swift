@@ -7,7 +7,11 @@ import Foundation
 public final class PasteService {
     public static let shared = PasteService()
 
-    private init() {}
+    private let pasteboard: NSPasteboard
+
+    init(pasteboard: NSPasteboard = .general) {
+        self.pasteboard = pasteboard
+    }
 
     /// The bundle identifier of the application that currently has focus.
     public var frontmostBundleIdentifier: String? {
@@ -19,13 +23,10 @@ public final class PasteService {
     /// Images are written as PNG data, everything else as plain text.
     @discardableResult
     public func write(content: String, contentType: String) -> Bool {
-        let pasteboard = NSPasteboard.general
-
         if contentType == "image" {
             if let data = imageData(for: content) {
                 pasteboard.clearContents()
-                pasteboard.setData(data, forType: .png)
-                return true
+                return pasteboard.setData(data, forType: .png)
             }
             return false
         }
@@ -36,9 +37,37 @@ public final class PasteService {
 
     /// Writes plain text to the system pasteboard.
     public func write(text: String) {
-        let pasteboard = NSPasteboard.general
+        _ = write(content: text, contentType: "text")
+    }
+
+    /// Keeps image bytes and adjacent runs of text in their original order.
+    /// Prepare the entire batch before replacing the user's pasteboard.
+    func writeMixedBatch(_ items: [SequenceQueueManager.QueueItem], separator: String) -> Bool {
+        var objects: [NSPasteboardItem] = []
+        var textRun: [String] = []
+
+        func flushText() -> Bool {
+            guard !textRun.isEmpty else { return true }
+            let item = NSPasteboardItem()
+            guard item.setString(textRun.joined(separator: separator), forType: .string) else { return false }
+            objects.append(item)
+            textRun.removeAll(keepingCapacity: true)
+            return true
+        }
+
+        for entry in items {
+            if entry.contentType == "image" {
+                guard flushText(), let data = imageData(for: entry.content) else { return false }
+                let item = NSPasteboardItem()
+                guard item.setData(data, forType: .png) else { return false }
+                objects.append(item)
+            } else {
+                textRun.append(entry.content)
+            }
+        }
+        guard flushText(), !objects.isEmpty else { return false }
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        return pasteboard.writeObjects(objects)
     }
 
     /// Returns the PNG payload of an image item, either base64 encoded or
@@ -49,31 +78,44 @@ public final class PasteService {
             let path = content.hasPrefix("~")
                 ? (content as NSString).expandingTildeInPath
                 : content
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: path)) {
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: path)), !data.isEmpty {
                 return data
             }
             return nil
         }
-        return Data(base64Encoded: content)
+        guard let data = Data(base64Encoded: content), !data.isEmpty else { return nil }
+        return data
     }
 
     /// Simulates a ⌘V keystroke.
-    public func simulatePaste(into bundleId: String? = nil, attempts: Int = 20) {
-        if let bundleId, NSWorkspace.shared.frontmostApplication?.bundleIdentifier != bundleId {
+    public func simulatePaste(into bundleId: String? = nil, attempts: Int = 20, expectedChangeCount: Int? = nil) {
+        let revision = expectedChangeCount ?? pasteboard.changeCount
+        guard pasteboard.changeCount == revision,
+              let app = NSWorkspace.shared.frontmostApplication else { return }
+        if let bundleId, app.bundleIdentifier != bundleId {
             guard attempts > 0 else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                self.simulatePaste(into: bundleId, attempts: attempts - 1)
+                self.simulatePaste(into: bundleId, attempts: attempts - 1, expectedChangeCount: revision)
             }
             return
         }
-        let source = CGEventSource(stateID: .combinedSessionState)
-        let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true)
-        keyDown?.flags = .maskCommand
-        keyDown?.post(tap: .cghidEventTap)
+        _ = postPaste(to: app.processIdentifier)
+    }
 
-        let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false)
-        keyUp?.flags = .maskCommand
-        keyUp?.post(tap: .cghidEventTap)
+    /// CoreGraphics reports event construction, but does not acknowledge
+    /// whether a destination accepted the paste.
+    func postPaste(to pid: pid_t) -> Bool {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              let source = CGEventSource(stateID: .combinedSessionState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) else {
+            return false
+        }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.postToPid(pid)
+        up.postToPid(pid)
+        return true
     }
 
     /// Brings the given application to the front.

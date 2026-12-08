@@ -105,6 +105,11 @@ public enum SQLiteError: Error, CustomStringConvertible {
     }
 }
 
+struct SearchRevision: Equatable {
+    let local: Int32
+    let external: Int
+}
+
 /// A thin, thread-safe wrapper over the SQLite C API.
 public final class SQLiteConnection {
     /// The file the database lives in.
@@ -116,10 +121,18 @@ public final class SQLiteConnection {
     private let lock = NSRecursiveLock()
 
     /// Creates (or opens) a database file, enabling WAL journalling.
-    public init(path: String) throws {
+    public convenience init(path: String) throws {
+        try self.init(path: path, readOnly: false)
+    }
+
+    private let readOnly: Bool
+
+    init(path: String, readOnly: Bool) throws {
         self.path = path
+        self.readOnly = readOnly
         var db: OpaquePointer?
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        let access = readOnly ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        let flags = access | SQLITE_OPEN_FULLMUTEX
         let status = sqlite3_open_v2(path, &db, flags, nil)
         guard status == SQLITE_OK, let db else {
             let message = db.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown error"
@@ -129,9 +142,9 @@ public final class SQLiteConnection {
         handle = db
 
         // Mirrors the pragmas used by the previous better-sqlite3 build.
-        try execute("PRAGMA journal_mode = WAL;")
-        try execute("PRAGMA foreign_keys = ON;")
         try execute("PRAGMA busy_timeout = 5000;")
+        if !readOnly { try execute("PRAGMA journal_mode = WAL;") }
+        try execute("PRAGMA foreign_keys = ON;")
     }
 
     deinit {
@@ -193,10 +206,19 @@ public final class SQLiteConnection {
     }
 
     /// Runs a query and materialises every row.
-    public func query(_ sql: String, _ bindings: [SQLValue] = []) throws -> [SQLRow] {
+    public func query(_ sql: String, _ bindings: [SQLValue] = [], cancellable: Bool = false) throws -> [SQLRow] {
         lock.lock()
         defer { lock.unlock() }
-        return try queryLocked(sql, bindings)
+        var rows: [SQLRow] = []
+        try visitRowsLocked(sql, bindings, cancellable: cancellable || readOnly) { rows.append($0) }
+        return rows
+    }
+
+    /// Streams one SELECT snapshot without retaining every clipboard payload.
+    func visitRows(_ sql: String, _ bindings: [SQLValue], _ visit: (SQLRow) throws -> Void) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try visitRowsLocked(sql, bindings, cancellable: false, visit)
     }
 
     /// Returns the first column of the first row as an integer.
@@ -213,13 +235,42 @@ public final class SQLiteConnection {
     public func transaction<T>(_ body: () throws -> T) throws -> T {
         lock.lock()
         defer { lock.unlock() }
-        try executeLocked("BEGIN IMMEDIATE;", [])
+        guard let handle else { throw SQLiteError.statementFailed("database is closed") }
+        // SAVEPOINT names nest in SQLite. RELEASE and ROLLBACK TO always
+        // address the most recent savepoint of that name on this connection.
+        let nested = sqlite3_get_autocommit(handle) == 0
+        try executeLocked(nested ? "SAVEPOINT stash_nested" : "BEGIN IMMEDIATE", [])
         do {
             let result = try body()
-            try executeLocked("COMMIT;", [])
+            try executeLocked(nested ? "RELEASE stash_nested" : "COMMIT", [])
             return result
         } catch {
-            try? executeLocked("ROLLBACK;", [])
+            if nested {
+                try? executeLocked("ROLLBACK TO stash_nested", [])
+                try? executeLocked("RELEASE stash_nested", [])
+            } else {
+                try? executeLocked("ROLLBACK", [])
+            }
+            throw error
+        }
+    }
+
+    /// Holds one WAL read snapshot across cache validation and result selection.
+    /// Uncommitted writes can still roll back, so they never populate or reuse a cache.
+    func withSearchSnapshot<T>(_ body: (SearchRevision?) throws -> T) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else { throw SQLiteError.statementFailed("database is closed") }
+        guard sqlite3_get_autocommit(handle) != 0 else { return try body(nil) }
+        try executeLocked("BEGIN DEFERRED", [])
+        do {
+            let version = try scalarInt("PRAGMA main.data_version")
+            let revision = SearchRevision(local: sqlite3_total_changes(handle), external: version)
+            let result = try body(revision)
+            try executeLocked("COMMIT", [])
+            return result
+        } catch {
+            try? executeLocked("ROLLBACK", [])
             throw error
         }
     }
@@ -236,23 +287,35 @@ public final class SQLiteConnection {
         }
     }
 
-    private func queryLocked(_ sql: String, _ bindings: [SQLValue]) throws -> [SQLRow] {
+    private func visitRowsLocked(_ sql: String, _ bindings: [SQLValue], cancellable: Bool,
+                                 _ visit: (SQLRow) throws -> Void) throws {
         let statement = try prepareLocked(sql)
         defer { sqlite3_finalize(statement) }
         try bind(statement, bindings)
 
-        var rows: [SQLRow] = []
+        let observeCancellation = cancellable && sqlite3_stmt_readonly(statement) != 0
+            && withUnsafeCurrentTask { $0 != nil }
+        if observeCancellation {
+            try Task.checkCancellation()
+            // Invoked synchronously on the Swift task executing sqlite3_step.
+            // Scope the callback to this statement while holding the connection lock.
+            sqlite3_progress_handler(handle, 1024, { _ in Task.isCancelled ? 1 : 0 }, nil)
+        }
+        defer {
+            if observeCancellation { sqlite3_progress_handler(handle, 0, nil, nil) }
+        }
         while true {
             let status = sqlite3_step(statement)
             if status == SQLITE_ROW {
-                rows.append(try readRow(statement))
+                try visit(readRow(statement))
             } else if status == SQLITE_DONE {
                 break
+            } else if status == SQLITE_INTERRUPT && observeCancellation && Task.isCancelled {
+                throw CancellationError()
             } else {
                 throw SQLiteError.statementFailed(errorMessage)
             }
         }
-        return rows
     }
 
     private func prepareLocked(_ sql: String) throws -> OpaquePointer {

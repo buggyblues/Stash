@@ -82,6 +82,26 @@ public enum Schema {
         // Keep the common ordered queries on the small metadata indexes instead of
         // sorting rows that contain potentially megabytes of clipboard content.
         try db.executeScript("""
+        CREATE TABLE IF NOT EXISTS sync_pending_items (
+          sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+          item_id TEXT NOT NULL UNIQUE REFERENCES clipboard_items(id) ON DELETE CASCADE
+        );
+        CREATE TRIGGER IF NOT EXISTS sync_pending_insert AFTER INSERT ON clipboard_items BEGIN
+          INSERT INTO sync_pending_items(item_id) VALUES (NEW.id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS sync_pending_update AFTER UPDATE ON clipboard_items BEGIN
+          DELETE FROM sync_pending_items WHERE item_id = NEW.id;
+          INSERT INTO sync_pending_items(item_id) VALUES (NEW.id);
+        END;
+        CREATE INDEX IF NOT EXISTS idx_items_updated ON clipboard_items(updated_at);
+        CREATE INDEX IF NOT EXISTS idx_items_source_app ON clipboard_items(source_app)
+          WHERE source_app IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_items_source_order ON clipboard_items(
+          CASE WHEN json_valid(source_app) THEN json_extract(source_app, '$.bundleId') END,
+          is_pinned DESC, updated_at DESC
+        ) WHERE source_app IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_items_legacy_tags ON clipboard_items(id)
+          WHERE tags IS NOT NULL AND tags != '';
         CREATE INDEX IF NOT EXISTS idx_items_pinned_updated
           ON clipboard_items(is_pinned DESC, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_items_pinned_usage_updated

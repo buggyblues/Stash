@@ -194,15 +194,18 @@ public final class ContentEncryptor {
 
     /// Encrypts content for storage; returns `nil` when no key is configured.
     public func encryptContent(_ plaintext: String) -> String? {
+        try? encryptedContentIfConfigured(plaintext)
+    }
+
+    /// A storage write must propagate encryption errors when a key is active.
+    /// nil indicates that this snapshot of the configuration has no key.
+    func encryptedContentIfConfigured(_ plaintext: String) throws -> String? {
         lock.lock()
         let key = cachedKey
         lock.unlock()
         guard let key else { return nil }
-        guard let cipher = try? Encryption.encrypt(plaintext, key: key),
-              let data = try? JSONEncoder().encode(cipher),
-              let text = String(data: data, encoding: .utf8)
-        else { return nil }
-        return text
+        let cipher = try Encryption.encrypt(plaintext, key: key)
+        return String(decoding: try JSONEncoder().encode(cipher), as: UTF8.self)
     }
 
     /// Decrypts stored content; returns `nil` when no key is configured or the

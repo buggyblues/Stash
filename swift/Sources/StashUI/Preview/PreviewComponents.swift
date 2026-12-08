@@ -2,102 +2,46 @@ import AppKit
 import StashCore
 import SwiftUI
 
-/// The syntax highlighted code preview.
-public struct CodePreviewView: View {
-    let code: String
-    let language: String
-    public let theme: StashTheme
+/// Preparing code and rich JSON on the worker keeps parsing and token assembly
+/// out of SwiftUI body evaluation. Queued work observes view-task cancellation.
+private actor PreviewFormatter {
+    static let shared = PreviewFormatter()
 
-    public init(code: String, language: String, theme: StashTheme) {
-        self.code = code
-        self.language = language
-        self.theme = theme
+    struct CodeInput: Equatable, Sendable {
+        let code: String
+        let language: String
     }
 
-    public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(highlighted.enumerated()), id: \.offset) { _, line in
-                    line.tokens.reduce(Text("")) { text, token in
-                        text + Text(token.text).foregroundColor(theme.color(for: token.kind))
-                    }
-                    .font(.system(size: 12, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
+    struct JSONInput: Equatable {
+        let text: String
+        let theme: StashTheme
+    }
+
+    struct JSONPreview {
+        let result: Formatters.JSONResult
+        let display: AttributedString
+    }
+
+    func highlight(_ input: CodeInput) -> [SyntaxHighlighter.Line] {
+        guard !Task.isCancelled else { return [] }
+        return SyntaxHighlighter.highlight(input.code, language: SyntaxLanguage(detected: input.language))
+    }
+
+    func json(_ input: JSONInput) -> JSONPreview? {
+        guard !Task.isCancelled else { return nil }
+        let result = Formatters.formatJSON(input.text)
+        guard result.valid else { return JSONPreview(result: result, display: AttributedString(result.formatted)) }
+        var display = AttributedString()
+        for fragment in JSONColorizer.tokenize(result.formatted) {
+            guard !Task.isCancelled else { return nil }
+            var span = AttributedString(fragment.text)
+            span.foregroundColor = color(for: fragment.kind, theme: input.theme)
+            display.append(span)
         }
-        .textSelection(.enabled)
+        return JSONPreview(result: result, display: display)
     }
 
-    private var highlighted: [SyntaxHighlighter.Line] {
-        let resolved = SyntaxLanguage(detected: language)
-        return SyntaxHighlighter.highlight(code, language: resolved)
-    }
-}
-
-/// The JSON preview with the validity badge and the copy button.
-public struct JsonPreviewView: View {
-    let content: String
-    public let theme: StashTheme
-    var showsHeader: Bool = true
-
-    public init(content: String, theme: StashTheme, showsHeader: Bool = true) {
-        self.content = content
-        self.theme = theme
-        self.showsHeader = showsHeader
-    }
-
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if showsHeader {
-                HStack(spacing: 10) {
-                    Text(result.valid ? L10n.t("preview.json.valid") : L10n.t("preview.json.invalid"))
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(result.valid ? jsonStringColor : theme.destructive)
-                    Spacer()
-                    Button {
-                        PasteServiceBridge.shared.writeText(result.formatted)
-                    } label: {
-                        Text(L10n.t("preview.copy"))
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundColor(theme.accentColor)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            ScrollView {
-                if result.valid {
-                    JSONColorizer.tokenize(result.formatted).reduce(Text("")) { text, fragment in
-                        text + Text(fragment.text).foregroundColor(color(for: fragment.kind))
-                    }
-                    .font(.system(size: 12, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-                } else {
-                    Text(result.formatted)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(theme.foreground)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                }
-            }
-            .frame(maxHeight: showsHeader ? 260 : .infinity)
-        }
-    }
-
-    private var result: Formatters.JSONResult {
-        Formatters.formatJSON(content)
-    }
-
-    private var jsonStringColor: Color {
-        theme.isDark ? Color(red: 0.31, green: 0.63, blue: 0.31) : Color(red: 0.31, green: 0.63, blue: 0.31)
-    }
-
-    private func color(for kind: JSONColorizer.Fragment.Kind) -> Color {
+    private func color(for kind: JSONColorizer.Fragment.Kind, theme: StashTheme) -> Color {
         switch kind {
         case .key:
             return theme.isDark
@@ -123,6 +67,103 @@ public struct JsonPreviewView: View {
             return theme.mutedForeground
         }
     }
+}
+
+/// The syntax highlighted code preview.
+public struct CodePreviewView: View {
+    let code: String
+    let language: String
+    @State private var highlighted = [SyntaxHighlighter.Line]()
+    public let theme: StashTheme
+
+    public init(code: String, language: String, theme: StashTheme) {
+        self.code = code
+        self.language = language
+        self.theme = theme
+    }
+
+    public var body: some View {
+        let input = PreviewFormatter.CodeInput(code: code, language: language)
+        let lines = highlighted
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(lines.indices, id: \.self) { index in
+                    lines[index].tokens.reduce(Text("")) { text, token in
+                        text + Text(token.text).foregroundColor(theme.color(for: token.kind))
+                    }
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .textSelection(.enabled)
+        .task(id: input) {
+            highlighted = []
+            let lines = await PreviewFormatter.shared.highlight(input)
+            guard !Task.isCancelled else { return }
+            highlighted = lines
+        }
+    }
+}
+
+/// The JSON preview with the validity badge and the copy button.
+public struct JsonPreviewView: View {
+    let content: String
+    public let theme: StashTheme
+    @State private var prepared: PreviewFormatter.JSONPreview?
+    var showsHeader: Bool = true
+
+    public init(content: String, theme: StashTheme, showsHeader: Bool = true) {
+        self.content = content
+        self.theme = theme
+        self.showsHeader = showsHeader
+    }
+
+    public var body: some View {
+        let input = PreviewFormatter.JSONInput(text: content, theme: theme)
+        VStack(alignment: .leading, spacing: 8) {
+            if let prepared {
+                if showsHeader {
+                    HStack(spacing: 10) {
+                        Text(prepared.result.valid ? L10n.t("preview.json.valid") : L10n.t("preview.json.invalid"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(prepared.result.valid ? jsonStringColor : theme.destructive)
+                        Spacer()
+                        Button {
+                            PasteServiceBridge.shared.writeText(prepared.result.formatted)
+                        } label: {
+                            Text(L10n.t("preview.copy"))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(theme.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                ScrollView {
+                    Text(prepared.display)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundColor(theme.foreground)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: showsHeader ? 260 : .infinity)
+            }
+        }
+        .task(id: input) {
+            prepared = nil
+            let result = await PreviewFormatter.shared.json(input)
+            guard !Task.isCancelled else { return }
+            prepared = result
+        }
+    }
+
+    private var jsonStringColor: Color {
+        theme.isDark ? Color(red: 0.31, green: 0.63, blue: 0.31) : Color(red: 0.31, green: 0.63, blue: 0.31)
+    }
+
 }
 
 /// The colour preview with the swatch and the HEX/RGB/HSL rows.
@@ -189,10 +230,13 @@ public struct ImagePreviewView: View {
     public let theme: StashTheme
     @StateObject private var loader = ImageLoader()
 
-    public init(content: String, metadata: String?, theme: StashTheme) {
+    private let cacheKey: String?
+
+    public init(content: String, metadata: String?, theme: StashTheme, cacheKey: String? = nil) {
         self.content = content
         self.metadata = metadata
         self.theme = theme
+        self.cacheKey = cacheKey
     }
 
     public var body: some View {
@@ -226,8 +270,8 @@ public struct ImagePreviewView: View {
                     .foregroundColor(theme.mutedForeground)
             }
         }
-        .task(id: content) {
-            loader.load(content: content, key: content)
+        .task(id: content.isEmpty ? nil : (cacheKey ?? content)) {
+            loader.load(content: content, key: cacheKey ?? content)
         }
     }
 

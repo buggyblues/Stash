@@ -65,6 +65,29 @@ public final class Repository {
     private let db: SQLiteConnection
     private let encryptor: ContentEncryptor
 
+    // Access is serialized by withSearchSnapshot. Only IDs from complete, selective
+    // result sets are retained; clipboard payloads and partial pages are never cached.
+    private struct SearchCandidates {
+        let query: String
+        let scope: SearchScope
+        let ids: [String]
+    }
+    private struct SearchScope: Equatable {
+        let starred: Bool
+        let tag: Data?
+        let contentType: Data?
+        let sourceApp: Data?
+
+        init(_ options: GetItemsOptions, leftFilter: LeftFilter) {
+            starred = leftFilter.isStarred
+            tag = leftFilter.slug.map { Data($0.utf8) }
+            contentType = options.contentType.map { Data($0.utf8) }
+            sourceApp = options.sourceApp.map { Data($0.utf8) }
+        }
+    }
+    private var searchRevision: SearchRevision?
+    private var recentSearches: [SearchCandidates] = []
+
     public init(db: SQLiteConnection, encryptor: ContentEncryptor = ContentEncryptor()) {
         self.db = db
         self.encryptor = encryptor
@@ -72,12 +95,18 @@ public final class Repository {
 
     public var connection: SQLiteConnection { db }
 
+    /// WAL readers see committed captures without occupying the writer's connection lock.
+    /// Anonymous and in-memory databases can only be read through their existing handle.
+    public func makePanelReader() throws -> Repository {
+        guard !db.path.isEmpty, db.path != ":memory:" else { return self }
+        let reader = try SQLiteConnection(path: db.path, readOnly: true)
+        return Repository(db: reader, encryptor: encryptor)
+    }
+
     // MARK: - Clipboard items
 
     public func insertItem(_ item: ClipboardItem) throws {
-        let content = encryptor.isKeySet
-            ? (encryptor.encryptContent(item.content) ?? item.content)
-            : item.content
+        let content = try encryptor.encryptedContentIfConfigured(item.content) ?? item.content
         try db.execute(
             """
             INSERT INTO clipboard_items (id, content, content_type, content_hash, preview, metadata,
@@ -105,8 +134,7 @@ public final class Repository {
     }
 
     public func updateItem(_ item: ClipboardItem) throws {
-        let content = encryptor.isKeySet
-            ? (encryptor.encryptContent(item.content) ?? item.content) : item.content
+        let content = try encryptor.encryptedContentIfConfigured(item.content) ?? item.content
         try db.execute("""
         UPDATE clipboard_items SET content = ?, content_type = ?, content_hash = ?, preview = ?, metadata = ?,
           is_favorite = ?, is_pinned = ?, source_app = ?, tags = ?, title = ?, category_id = ?,
@@ -121,11 +149,40 @@ public final class Repository {
         let resolvedLeftFilter = options.leftFilter
             ?? (options.favoritesOnly ? LeftFilter.starred : LeftFilter.all)
 
+        guard let search = options.searchQuery,
+              !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              search.utf8.count <= 256,
+              !search.contains("%"), !search.contains("_"), !search.utf8.contains(0)
+        else { return try selectItems(options, leftFilter: resolvedLeftFilter) }
+
+        return try db.withSearchSnapshot { revision in
+            guard let revision else { return try selectItems(options, leftFilter: resolvedLeftFilter) }
+            if revision != searchRevision {
+                recentSearches.removeAll(keepingCapacity: true)
+                searchRevision = revision
+            }
+            // SQLite LIKE compares Unicode code points. Swift's canonical-equivalence
+            // string matching could otherwise discard a valid result while narrowing.
+            let scope = SearchScope(options, leftFilter: resolvedLeftFilter)
+            let candidates = recentSearches.last { $0.scope == scope && search.utf8.starts(with: $0.query.utf8) }
+            if candidates?.ids.isEmpty == true { return [] }
+            let items = try selectItems(options, leftFilter: resolvedLeftFilter, ids: candidates?.ids)
+            if options.offset == 0, options.limit > 0, items.count < options.limit, items.count <= 64 {
+                if recentSearches.count == 8 { recentSearches.removeFirst() }
+                recentSearches.append(SearchCandidates(
+                    query: search, scope: scope, ids: items.map(\.id)
+                ))
+            }
+            return items
+        }
+    }
+
+    private func selectItems(_ options: GetItemsOptions, leftFilter: LeftFilter, ids: [String]? = nil) throws -> [ClipboardItem] {
         var conditions: [String] = []
         var params: [SQLValue] = []
         var fromClause = "FROM clipboard_items ci"
 
-        switch resolvedLeftFilter {
+        switch leftFilter {
         case .all:
             break
         case .starred:
@@ -139,22 +196,28 @@ public final class Repository {
             params.insert(.text(slug), at: 0)
         }
 
+        if let ids {
+            let parameters = Array(repeating: "?", count: ids.count).joined(separator: ",")
+            conditions.append("ci.id IN (\(parameters))")
+            params.append(contentsOf: ids.map(SQLValue.text))
+        }
+
         if let contentType = options.contentType {
             conditions.append("ci.content_type = ?")
             params.append(.text(contentType))
         }
 
         if let sourceApp = options.sourceApp {
-            conditions.append("CASE WHEN json_valid(ci.source_app) THEN json_extract(ci.source_app, '$.bundleId') END = ?")
+            conditions.append("ci.source_app IS NOT NULL AND CASE WHEN json_valid(ci.source_app) THEN json_extract(ci.source_app, '$.bundleId') END = ?")
             params.append(.text(sourceApp))
         }
 
         if let search = options.searchQuery, !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            conditions.append("(ci.content LIKE ? OR ci.preview LIKE ? OR ci.title LIKE ?)")
+            conditions.append("(ci.preview LIKE ? OR ci.title LIKE ? OR ci.content LIKE ?)")
             params.append(contentsOf: Array(repeating: .text("%\(search)%"), count: 3))
         }
 
-        let columns = options.includeContent ? "ci.*" : Self.itemSummaryColumns
+        let columns = options.includeContent ? "ci.*" : itemSummaryColumns
         var query = """
         SELECT \(columns),
           (SELECT GROUP_CONCAT(t2.slug, ',')
@@ -169,11 +232,11 @@ public final class Repository {
         let orderBy = options.sortBy == .usage
             ? "ci.is_pinned DESC, ci.use_count DESC, ci.updated_at DESC"
             : "ci.is_pinned DESC, ci.updated_at DESC"
-        query += " ORDER BY \(orderBy) LIMIT ? OFFSET ?"
+        query += " ORDER BY \(orderBy), ci.rowid ASC LIMIT ? OFFSET ?"
         params.append(.int(Int64(options.limit)))
         params.append(.int(Int64(options.offset)))
 
-        let rows = try db.query(query, params)
+        let rows = try db.query(query, params, cancellable: true)
         return rows.map { maybeDecrypt(item(from: $0)) }
     }
 
@@ -194,6 +257,15 @@ public final class Repository {
             return nil
         }
         return maybeDecrypt(item(from: row))
+    }
+
+    /// Touches an existing capture and returns its new state with one indexed lookup.
+    public func refreshItemByHash(_ hash: String, at timestamp: Int64) throws -> ClipboardItem? {
+        let rows = try db.query(
+            "UPDATE clipboard_items SET updated_at = ? WHERE content_hash = ? RETURNING *",
+            [.int(timestamp), .text(hash)]
+        )
+        return rows.first.map { maybeDecrypt(item(from: $0)) }
     }
 
     public func touchItem(_ id: String) throws {
@@ -393,9 +465,11 @@ public final class Repository {
     }
 
     public func applyTags(itemId: String, slugs: [String]) throws {
-        guard !slugs.isEmpty else { return }
-        let now = Self.now()
+        try applyTags(itemId: itemId, slugs: slugs, modifiedAt: Self.now())
+    }
 
+    func applyTags(itemId: String, slugs: [String], modifiedAt now: Int64) throws {
+        guard !slugs.isEmpty else { return }
         try db.transaction {
             for rawName in slugs {
                 let slug = Slug.make(rawName)
@@ -541,7 +615,7 @@ public final class Repository {
         }
 
         if let sourceApp = options.sourceApp {
-            conditions.append("CASE WHEN json_valid(ci.source_app) THEN json_extract(ci.source_app, '$.bundleId') END = ?")
+            conditions.append("ci.source_app IS NOT NULL AND CASE WHEN json_valid(ci.source_app) THEN json_extract(ci.source_app, '$.bundleId') END = ?")
             params.append(.text(sourceApp))
         }
 
@@ -584,12 +658,15 @@ public final class Repository {
 
     /// The panel only needs metadata and a short preview to render its list.
     /// The potentially very large content column is loaded on demand instead.
-    private static let itemSummaryColumns = """
+    private var itemSummaryColumns: String {
+        let preview = encryptor.isKeySet ? "ci.preview" :
+            "COALESCE(ci.preview, CASE WHEN ci.content_type <> 'image' THEN substr(ci.content, 1, 200) END)"
+        return """
     ci.id,
     '' AS content,
     ci.content_type,
     ci.content_hash,
-    ci.preview,
+    \(preview) AS preview,
     ci.metadata,
     ci.is_favorite,
     ci.is_pinned,
@@ -601,6 +678,7 @@ public final class Repository {
     ci.updated_at,
     ci.use_count
     """
+    }
 
     private func item(from row: SQLRow) -> ClipboardItem {
         ClipboardItem(
@@ -634,5 +712,28 @@ public final class Repository {
 
     private static func now() -> Int64 {
         Int64(Date().timeIntervalSince1970 * 1000)
+    }
+}
+
+extension Repository {
+    /// Stream one WAL snapshot through the encoder. A full snapshot and a
+    /// delta use the same projection so item tags survive either export.
+    func visitSyncItems(since start: Int64?, through end: Int64, pendingThrough sequence: Int,
+                        _ visit: (ClipboardItem) throws -> Void) throws {
+        var predicate = ""
+        var bindings: [SQLValue] = []
+        if let start {
+            predicate = "WHERE ci.updated_at BETWEEN ? AND ?"
+            bindings = [.int(start), .int(end)]
+            if sequence > 0 {
+                predicate += " OR ci.id IN (SELECT item_id FROM sync_pending_items WHERE sequence <= ?)"
+                bindings.append(.int(Int64(sequence)))
+            }
+        }
+        try db.visitRows("""
+        SELECT ci.*, (SELECT GROUP_CONCAT(t.slug, ',') FROM clipboard_item_tags cit
+          JOIN tags t ON t.id = cit.tag_id WHERE cit.item_id = ci.id) AS tag_slugs
+        FROM clipboard_items ci \(predicate)
+        """, bindings) { row in try visit(maybeDecrypt(item(from: row))) }
     }
 }

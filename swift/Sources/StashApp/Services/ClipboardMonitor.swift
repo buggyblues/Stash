@@ -3,16 +3,26 @@ import CryptoKit
 import Foundation
 import StashCore
 
-/// Watches the system pasteboard and records every new copy.
-///
-/// Text and images are captured separately, mirroring the behaviour of the
-/// previous implementation: an image is only inspected when the text content
-/// did not just change.
+/// Snapshots the pasteboard on the main thread. A serial worker classifies and
+/// stores observed copies in order without blocking the panel or retaining an
+/// unbounded backlog of pasteboard images.
 public final class ClipboardMonitor {
     private var timer: Timer?
-    private var lastChangeCount = -1
+    private var lastChangeCount: Int?
     private let pasteboard: NSPasteboard
-    private var polling = false
+    private let worker = DispatchQueue(label: "Stash.clipboard.capture", qos: .userInitiated)
+    private var readingPasteboard = false
+    private var pendingCount = 0
+    private var pollWhenReady = false
+    private var generation = 0
+
+    // Worker-owned. Keep only the digests; the original image bytes can be released.
+    private var lastImageHashes: (raw: String, normalized: String)?
+
+    private enum Payload {
+        case text(String)
+        case image(Data)
+    }
 
     private let repository: Repository
     private var onNewItem: ((ClipboardItem) -> Void)?
@@ -36,6 +46,7 @@ public final class ClipboardMonitor {
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.poll()
         }
+        timer.tolerance = 0.05
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -43,34 +54,78 @@ public final class ClipboardMonitor {
     public func stop() {
         timer?.invalidate()
         timer = nil
+        pollWhenReady = false
+        generation += 1
+        // AppDelegate closes SQLite immediately after stop(). Finish all snapshots
+        // already handed to the worker. The worker never waits on the main queue.
+        worker.sync {}
     }
 
     func poll() {
-        guard !polling, pasteboard.changeCount != lastChangeCount else { return }
-        lastChangeCount = pasteboard.changeCount
-        polling = true
-        defer { polling = false }
+        guard !readingPasteboard else { return }
+        let revision = pasteboard.changeCount
+        guard revision != lastChangeCount else { return }
+        // One copy can be processed while the next waits. A later timer tick or
+        // completion will re-read the current revision when capacity is available.
+        guard pendingCount < 2 else {
+            pollWhenReady = true
+            return
+        }
+        readingPasteboard = true
+        defer { readingPasteboard = false }
 
-        let textChanged = checkText()
-        if !textChanged {
-            checkImage()
+        let payload: Payload?
+        if let text = pasteboard.string(forType: .string),
+           text.rangeOfCharacter(from: Self.nonTrimCharacters) != nil {
+            payload = .text(text)
+        } else if let raw = pasteboard.data(forType: .png) ?? pasteboard.data(forType: .tiff),
+                  !raw.isEmpty {
+            payload = .image(raw)
+        } else {
+            payload = nil
+        }
+
+        // Promised pasteboard data can take time to materialise. Retry on the next
+        // poll if ownership changed while we were reading this revision.
+        guard pasteboard.changeCount == revision else { return }
+        lastChangeCount = revision
+        guard let payload else { return }
+
+        let source = currentSourceApp()
+        let timestamp = Self.now()
+        let epoch = generation
+        pendingCount += 1
+        worker.async { [self] in
+            let result = autoreleasepool {
+                Result {
+                    switch payload {
+                    case let .text(text):
+                        return try recordText(text, source: source, timestamp: timestamp)
+                    case let .image(data):
+                        return try recordImage(data, source: source, timestamp: timestamp)
+                    }
+                }
+            }
+            DispatchQueue.main.async { [self] in
+                pendingCount -= 1
+                switch result {
+                case let .success(item):
+                    if epoch == generation { onNewItem?(item) }
+                case let .failure(error):
+                    NSLog("[Clipboard] capture failed: \(error)")
+                    if lastChangeCount == revision { lastChangeCount = nil }
+                }
+                if pollWhenReady && epoch == generation {
+                    pollWhenReady = false
+                    poll()
+                }
+            }
         }
     }
 
-    // MARK: - Text
-
-    private func checkText() -> Bool {
-        guard let text = pasteboard.string(forType: .string),
-              !text.trimmingCharacters(in: Self.trimCharacters).isEmpty
-        else { return false }
-
+    private func recordText(_ text: String, source: String?, timestamp: Int64) throws -> ClipboardItem {
         let hash = Self.sha256(Data(text.utf8))
-
-        if let existing = try? repository.getItemByHash(hash) {
-            try? repository.touchItem(existing.id)
-            if let refreshed = try? repository.getItemById(existing.id) { onNewItem?(refreshed) }
-            return true
-        }
+        if let existing = try repository.refreshItemByHash(hash, at: timestamp) { return existing }
 
         let detection = ContentDetector.detect(text)
         let preview = String(text.prefix(200))
@@ -83,47 +138,43 @@ public final class ClipboardMonitor {
             metadata: detection.metadata.map { Self.encodeMetadata($0) },
             isFavorite: false,
             isPinned: false,
-            sourceApp: currentSourceApp(),
+            sourceApp: source,
             tags: nil,
             title: nil,
             categoryId: nil,
-            createdAt: Self.now(),
-            updatedAt: Self.now(),
+            createdAt: timestamp,
+            updatedAt: timestamp,
             useCount: 0
         )
 
-        do {
-            try repository.insertItem(item)
-            onNewItem?(item)
-        } catch { NSLog("[Clipboard] capture failed: \(error)") }
-        return true
+        try repository.insertItem(item)
+        return item
     }
 
-    // MARK: - Images
-
-    private func checkImage() {
-        guard let raw = pasteboard.data(forType: .png) ?? pasteboard.data(forType: .tiff),
-              !raw.isEmpty
-        else { return }
-
-        // The previous build always stored PNG, so the payload is normalised
-        // before it is hashed and written.
-        let (data, size) = Self.normalizedPNG(from: raw)
-        let hash = Self.sha256(data)
-
-        if let existing = try? repository.getItemByHash(hash) {
-            try? repository.touchItem(existing.id)
-            if let refreshed = try? repository.getItemById(existing.id) { onNewItem?(refreshed) }
-            return
+    private func recordImage(_ raw: Data, source: String?, timestamp: Int64) throws -> ClipboardItem {
+        let rawHash = Self.sha256(raw)
+        if let cached = lastImageHashes, cached.raw == rawHash,
+           let existing = try repository.refreshItemByHash(cached.normalized, at: timestamp) {
+            return existing
         }
 
+        // Preserve the normalized PNG hash used by existing databases, including
+        // when the same picture arrives as TIFF. Repeated identical pasteboard
+        // bytes can use the cached hash without decoding or encoding any pixels.
+        let (data, size) = Self.normalizedPNG(from: raw)
+        let hash = Self.sha256(data)
+        lastImageHashes = (rawHash, hash)
+        if let existing = try repository.refreshItemByHash(hash, at: timestamp) { return existing }
+
+        var storedFile: URL?
         let content: String
         if data.count > Self.maxImageBase64Size {
             let directory = AppPaths.imagesDirectory
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let fileURL = directory.appendingPathComponent("\(Self.makeId()).png")
             do {
-                try data.write(to: fileURL)
+                try data.write(to: fileURL, options: .atomic)
+                storedFile = fileURL
                 content = fileURL.path
             } catch {
                 content = data.base64EncodedString()
@@ -141,19 +192,22 @@ public final class ClipboardMonitor {
             metadata: size.map { Self.encodeImageMetadata(width: $0.width, height: $0.height) },
             isFavorite: false,
             isPinned: false,
-            sourceApp: currentSourceApp(),
+            sourceApp: source,
             tags: nil,
             title: nil,
             categoryId: nil,
-            createdAt: Self.now(),
-            updatedAt: Self.now(),
+            createdAt: timestamp,
+            updatedAt: timestamp,
             useCount: 0
         )
 
         do {
             try repository.insertItem(item)
-            onNewItem?(item)
-        } catch { NSLog("[Clipboard] capture failed: \(error)") }
+            return item
+        } catch {
+            if let storedFile { try? FileManager.default.removeItem(at: storedFile) }
+            throw error
+        }
     }
 
     // MARK: - Helpers
@@ -201,6 +255,8 @@ public final class ClipboardMonitor {
     /// The characters that are stripped by the JavaScript `String.trim()`.
     static let trimCharacters = CharacterSet.whitespacesAndNewlines
         .union(CharacterSet(charactersIn: "\u{FEFF}"))
+
+    private static let nonTrimCharacters = trimCharacters.inverted
 
     static func sha256(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()

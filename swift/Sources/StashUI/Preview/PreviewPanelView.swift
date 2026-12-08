@@ -34,11 +34,12 @@ public struct PreviewPanelView: View {
             }
 
             toolbar
+                .disabled(contentLoader.content == nil)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
         }
         .background(theme.card)
-        .task(id: item.id) {
+        .task(id: item.panelPayloadVersion) {
             contentLoader.set(nil)
             let loaded = await model.loadItemContent(item.id)
             guard !Task.isCancelled else { return }
@@ -98,10 +99,7 @@ public struct PreviewPanelView: View {
     }
 
     private var timestampText: String {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: Date(timeIntervalSince1970: Double(item.createdAt) / 1000))
+        Date(timeIntervalSince1970: Double(item.createdAt) / 1000).formatted(date: .abbreviated, time: .shortened)
     }
 
     // MARK: - Body
@@ -121,7 +119,7 @@ public struct PreviewPanelView: View {
         case ContentType.color.rawValue:
             ColorPreviewView(content: text, theme: theme)
         case ContentType.image.rawValue:
-            ImagePreviewView(content: text, metadata: item.metadata, theme: theme)
+            ImagePreviewView(content: text, metadata: item.metadata, theme: theme, cacheKey: item.contentHash)
         default:
             Text(text)
                 .font(.system(size: 13, design: item.contentType == ContentType.text.rawValue ? .default : .monospaced))

@@ -251,13 +251,11 @@ struct SyncSectionView: View {
                     ) {
                         isSyncing = true
                         NotificationCenter.default.post(name: .stashSyncNow, object: nil)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                            isSyncing = false
-                        }
                     }
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .stashSyncFinished)) { _ in isSyncing = false }
     }
 }
 
@@ -796,6 +794,7 @@ struct AboutSectionView: View {
 }
 
 public extension Notification.Name {
+    static let stashSyncFinished = Notification.Name("com.zpaste.app.syncFinished")
     static let stashSyncNow = Notification.Name("com.zpaste.app.syncNow")
     static let stashBatchSeparatorChanged = Notification.Name("com.zpaste.app.batchSeparatorChanged")
     static let stashWidgetFollowFilterChanged = Notification.Name("com.zpaste.app.widgetFollowFilterChanged")

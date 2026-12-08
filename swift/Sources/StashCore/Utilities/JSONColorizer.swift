@@ -1,10 +1,6 @@
 import Foundation
 
 /// Splits a JSON document into coloured tokens.
-///
-/// The key detection mirrors the previous implementation: a quoted fragment is
-/// treated as a key when the document contains the same fragment followed by a
-/// colon.
 public enum JSONColorizer {
     /// A coloured fragment of a JSON document.
     public struct Fragment: Equatable, Sendable {
@@ -31,21 +27,17 @@ public enum JSONColorizer {
         var fragments: [Fragment] = []
         let segments = splitQuotedSegments(json)
 
-        for segment in segments {
+        for (index, segment) in segments.enumerated() {
             if segment.isQuoted {
-                let inner = String(segment.text.dropFirst().dropLast())
-                if isKey(inner, in: json) {
-                    fragments.append(Fragment(kind: .key, text: segment.text))
-                } else {
-                    fragments.append(Fragment(kind: .string, text: segment.text))
-                }
+                let next = index + 1
+                let key = next < segments.count && !segments[next].isQuoted
+                    && segments[next].text.first(where: { !$0.isWhitespace }) == ":"
+                fragments.append(Fragment(kind: key ? .key : .string, text: segment.text))
                 continue
             }
 
             // Split the non quoted part into literals and punctuation.
             var buffer = ""
-            var characters = Array(segment.text)
-            var index = 0
 
             func flush() {
                 if !buffer.isEmpty {
@@ -54,15 +46,13 @@ public enum JSONColorizer {
                 }
             }
 
-            while index < characters.count {
-                let character = characters[index]
+            for character in segment.text {
                 if character.isLetter || character.isNumber || character == "." || character == "-" || character == "+" {
                     buffer.append(character)
                 } else {
                     flush()
                     fragments.append(Fragment(kind: .punctuation, text: String(character)))
                 }
-                index += 1
             }
             flush()
         }
@@ -80,10 +70,6 @@ public enum JSONColorizer {
             return .number
         }
         return .punctuation
-    }
-
-    private static func isKey(_ inner: String, in document: String) -> Bool {
-        document.contains("\"\(inner)\":")
     }
 
     private struct Segment {

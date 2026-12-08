@@ -226,16 +226,18 @@ public final class WidgetViewModel: ObservableObject {
                 contentType: filter.contentType,
                 leftFilter: filter.leftFilter,
                 sourceApp: filter.sourceApp,
-                sortBy: filter.sortBy
+                sortBy: filter.sortBy,
+                includeContent: false
             )
         } else {
-            options = GetItemsOptions(limit: 5)
+            options = GetItemsOptions(limit: 5, includeContent: false)
         }
-        items = (try? repository.getItems(options: options)) ?? []
+        if let next = try? repository.getItems(options: options), next != items { items = next }
     }
 
     public func paste(_ item: ClipboardItem) {
-        onPaste?(item)
+        guard let full = try? repository.getItemById(item.id) else { return }
+        onPaste?(full)
     }
 
     public func loadContent(_ id: String) async -> String? {

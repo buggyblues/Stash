@@ -84,8 +84,11 @@ public enum JSONValue: Equatable {
     /// Formats a number the way JavaScript does.
     static func formatNumber(_ value: Double) -> String {
         if value.isNaN || value.isInfinite { return "null" }
+        if let integer = Int64(exactly: value) { return String(integer) }
         if value == value.rounded(), abs(value) < 1e21 {
-            return String(Int64(value))
+            // JavaScript emits decimal notation throughout this range, including
+            // finite integers that cannot be represented by Int64.
+            return NSDecimalNumber(string: String(value), locale: Locale(identifier: "en_US_POSIX")).stringValue
         }
         return String(value)
     }

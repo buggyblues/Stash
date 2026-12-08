@@ -28,8 +28,6 @@ final class SyncImportLoadTests: XCTestCase {
         let committed = try repo.getItemCount()
         let tagged = try db.scalarInt("SELECT COUNT(*) FROM clipboard_item_tags")
         print("STASH_SYNC_BATCH files=\(count) committed=\(committed) tagged=\(tagged) refreshes=\(refreshes)")
-        XCTExpectFailure("Baseline tagged imports start a transaction inside the file transaction.") {
-            XCTAssertEqual([committed, tagged, refreshes], [count, count, 1])
-        }
+        XCTAssertEqual([committed, tagged, refreshes], [count, count, 1])
     }
 }

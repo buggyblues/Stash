@@ -225,6 +225,116 @@ final class RepositoryParityTests: XCTestCase {
         XCTAssertEqual(found.map(\.id), ["a"])
     }
 
+    func testSearchRefinementPreservesScopeWildcardAndPageBoundaries() throws {
+        try repository.insertItem(makeItem(id: "new", content: "alpaca", type: "url", updated: 2))
+        try repository.insertItem(makeItem(id: "old", content: "alphabet", updated: 1))
+        let partial = try repository.getItems(options: GetItemsOptions(limit: 1, searchQuery: "alp"))
+        XCTAssertEqual(partial.map(\.id), ["new"])
+        XCTAssertEqual(try repository.searchItems("alphabet").map(\.id), ["old"])
+        XCTAssertTrue(try repository.getItems(options: GetItemsOptions(contentType: "url", searchQuery: "alphabet")).isEmpty)
+        XCTAssertEqual(try repository.searchItems("alphabet").map(\.id), ["old"])
+        XCTAssertEqual(try repository.searchItems("al_a%").map(\.id), ["new"])
+        XCTAssertEqual(try repository.getItems(options: GetItemsOptions(limit: 1, offset: 1, searchQuery: "alp")).map(\.id), ["old"])
+    }
+
+    func testSearchRefinementUsesSQLiteUnicodeSemantics() throws {
+        try repository.insertItem(makeItem(id: "composed", content: "éclair"))
+        try repository.insertItem(makeItem(id: "decomposed", content: "e\u{301}clair"))
+        XCTAssertEqual(try repository.searchItems("é").map(\.id), ["composed"])
+        XCTAssertEqual(try repository.searchItems("e\u{301}clair").map(\.id), ["decomposed"])
+    }
+
+    func testSearchInvalidatesAcrossConnectionsAndRollbacks() throws {
+        try repository.insertItem(makeItem(id: "one", content: "alpha one"))
+        XCTAssertEqual(try repository.searchItems("alpha").map(\.id), ["one"])
+        let writerDB = try SQLiteConnection(path: databasePath)
+        defer { writerDB.close() }
+        let writer = Repository(db: writerDB)
+        try writer.insertItem(makeItem(id: "two", content: "alpha two"))
+        XCTAssertEqual(try repository.searchItems("alpha two").map(\.id), ["two"])
+
+        enum Stop: Error { case rollback }
+        XCTAssertThrowsError(try database.transaction {
+            try repository.deleteItem("two")
+            XCTAssertTrue(try repository.searchItems("alpha two").isEmpty)
+            throw Stop.rollback
+        })
+        XCTAssertEqual(try repository.searchItems("alpha two").map(\.id), ["two"])
+        try repository.updateItemTitle("one", title: "alpha two")
+        XCTAssertEqual(Set(try repository.searchItems("alpha two").map(\.id)), ["one", "two"])
+    }
+
+    func testPanelWALReaderSeesOnlyCommittedCaptures() throws {
+        let reader = try repository.makePanelReader()
+        XCTAssertFalse(reader === repository)
+        XCTAssertTrue(try reader.searchItems("alpha").isEmpty)
+        try database.transaction {
+            try repository.insertItem(makeItem(id: "one", content: "alpha"))
+            XCTAssertTrue(try reader.searchItems("alpha").isEmpty)
+        }
+        XCTAssertEqual(try reader.searchItems("alpha").map(\.id), ["one"])
+        XCTAssertThrowsError(try reader.deleteItem("one"))
+    }
+
+    func testCancelledReadReleasesConnectionForNextQuery() async throws {
+        let reader = try repository.makePanelReader()
+        let started = expectation(description: "Reader started")
+        let task = Task.detached {
+            started.fulfill()
+            return try reader.connection.query("""
+            WITH RECURSIVE seq(n) AS (
+              VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 1000000000
+            ) SELECT sum(n) FROM seq
+            """)
+        }
+        await fulfillment(of: [started], timeout: 5)
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Cancelled query completed")
+        } catch is CancellationError {}
+        XCTAssertEqual(try reader.connection.scalarInt("SELECT 42"), 42)
+    }
+
+    func testSearchRefinementBenchmarkWithTenThousandItems() throws {
+        try database.executeScript("""
+        WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 10000)
+        INSERT INTO clipboard_items(id, content, content_type, content_hash, preview, created_at, updated_at)
+        SELECT 'entry_' || n,
+               CASE WHEN n <= 8 THEN 'selective match ' ELSE 'ordinary clipboard text ' END || n,
+               'text', 'hash_' || n, 'preview ' || n, n, n FROM seq;
+        """)
+        let refinedQuery = "selective match 7"
+        var cold: [Double] = []
+        var narrowed: [Double] = []
+        func measureSearch(_ subject: Repository) throws -> Double {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let results = try subject.searchItems(refinedQuery)
+            let elapsed = DispatchTime.now().uptimeNanoseconds - start
+            XCTAssertEqual(results.map(\.id), ["entry_7"])
+            return Double(elapsed) / 1_000_000
+        }
+
+        for _ in 0..<21 {
+            cold.append(try measureSearch(Repository(db: database)))
+            let subject = Repository(db: database)
+            XCTAssertEqual(try subject.searchItems("selective").count, 8)
+            narrowed.append(try measureSearch(subject))
+        }
+        print("10K search, 21 samples, median ms: cold=\(cold.sorted()[10]), narrowed=\(narrowed.sorted()[10])")
+    }
+
+    func testRefreshingCaptureByHashReturnsUpdatedItemAndPreservesUsage() throws {
+        XCTAssertNil(try repository.refreshItemByHash("missing", at: 2))
+        try repository.insertItem(makeItem(id: "one", content: "payload", created: 1, useCount: 4))
+        let refreshed = try XCTUnwrap(try repository.refreshItemByHash("hash-one", at: 2))
+        XCTAssertEqual(refreshed.updatedAt, 2)
+        XCTAssertEqual(refreshed.createdAt, 1)
+        XCTAssertEqual(refreshed.useCount, 4)
+        XCTAssertEqual(refreshed.content, "payload")
+        XCTAssertEqual(try repository.getItemCount(), 1)
+    }
+
     // MARK: - Tags
 
     func testRenamingATagChangesItsSlug() throws {

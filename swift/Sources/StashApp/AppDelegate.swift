@@ -178,7 +178,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         widgetModel.setFollowFilter(settings.widgetFollowFilter)
         syncWidgetFilter()
         panelModel.onDataChanged = { [weak self] in
-            self?.widgetModel.load()
+            self?.refreshVisibleWidget()
             self?.trayController.refresh()
         }
     }
@@ -187,8 +187,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController.setContent(panelRootView())
         settingsController.onClosed = { [weak self] in
             self?.panelModel.loadItems()
-            self?.panelModel.loadTags()
-            self?.widgetModel.load()
+            self?.refreshVisibleWidget()
             self?.trayController.refresh()
             self?.panelController.show()
         }
@@ -222,7 +221,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.panelModel.addItem(item)
-                self.widgetModel.load()
+                self.refreshVisibleWidget()
                 self.trayController.refresh()
             }
         }
@@ -265,7 +264,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.syncService?.syncNow() }
+            Task { @MainActor in
+                guard let service = self?.syncService, self?.settings.iCloudSync == true else {
+                    NotificationCenter.default.post(name: .stashSyncFinished, object: nil)
+                    return
+                }
+                service.requestSync {
+                    NotificationCenter.default.post(name: .stashSyncFinished, object: nil)
+                }
+            }
         }
 
         NotificationCenter.default.addObserver(
@@ -285,7 +292,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let value = notification.object as? Bool else { return }
             Task { @MainActor in
                 self?.widgetModel.setFollowFilter(value)
-                self?.widgetModel.load()
+                self?.refreshVisibleWidget()
             }
         }
 
@@ -322,7 +329,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         registerHotKey(settings.widgetToggleShortcut, "widget") { [weak self] in
             self?.widgetController.toggle()
-            self?.widgetModel.load()
+            self?.refreshVisibleWidget()
         }
         for index in 1...5 {
             registerHotKey("\(settings.widgetQuickPastePrefix)+\(index)", "quickPaste\(index)") { [weak self] in
@@ -353,8 +360,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         guard
               items.indices.contains(index)
         else { return }
-        let item = items[index]
-        paste(item, fromWidget: true)
+        widgetModel.paste(items[index])
     }
 
     // MARK: - Actions
@@ -367,6 +373,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             ? frontmost?.bundleIdentifier : panelController.previousApp
 
         guard PasteService.shared.write(content: item.content, contentType: item.contentType) else { return }
+        let revision = NSPasteboard.general.changeCount
         if !fromWidget {
             panelController.hide()
         } else if !widgetModel.isPinned {
@@ -375,7 +382,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         try? repository.incrementUseCount(item.id)
         panelModel.hasPendingReload = true
-        widgetModel.load()
+        refreshVisibleWidget()
         trayController.refresh()
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
@@ -383,7 +390,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 PasteService.shared.activate(bundleId: previousApp)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
-                PasteService.shared.simulatePaste(into: previousApp)
+                PasteService.shared.simulatePaste(into: previousApp, expectedChangeCount: revision)
             }
         }
     }
@@ -405,17 +412,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             sortBy: panelModel.sortBy
         ))
         if settings.widgetFollowFilter {
-            widgetModel.load()
+            refreshVisibleWidget()
         }
+    }
+
+    private func refreshVisibleWidget() {
+        if widgetController.isVisible { widgetModel.load() }
     }
 
     private func startSync() {
         if syncService == nil {
-            syncService = ICloudSync(repository: repository)
+            // WAL lets the panel read while a separate connection imports a file.
+            do {
+                let connection = try SQLiteConnection(path: database.path)
+                syncService = ICloudSync(repository: Repository(db: connection))
+            } catch {
+                NSLog("[Stash] could not open the sync connection: \(error.localizedDescription)")
+                return
+            }
             syncService?.onImported = { [weak self] in
                 self?.panelModel.loadItems()
-                self?.panelModel.loadTags()
-                self?.widgetModel.load()
+                self?.refreshVisibleWidget()
                 self?.trayController.refresh()
             }
         }
@@ -489,7 +506,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             try? self.repository.autoCleanup(maxItems: maxItems)
             try? self.repository.cleanupByRetention(days: self.settings.historyRetention)
             self.panelModel.loadItems()
-            self.widgetModel.load()
+            self.refreshVisibleWidget()
             self.trayController.refresh()
             }
         }

@@ -99,15 +99,19 @@ final class NativeRegressionTests: XCTestCase {
         let model = PanelViewModel(repository: repo)
         model.isVisible = true
         model.search("payload")
+        await model.waitForPendingReads()
         XCTAssertEqual(model.items.count, 2)
         model.setFilterType("url")
+        await model.waitForPendingReads()
         XCTAssertEqual(model.searchQuery, "payload")
         XCTAssertEqual(model.items.map(\.id), ["beta"])
         let new = item("new-text", timestamp: 10)
         try repo.insertItem(new)
         model.addItem(new)
+        await model.waitForPendingReads()
         XCTAssertEqual(model.items.map(\.id), ["beta"])
         model.search("alpha")
+        await model.waitForPendingReads()
         XCTAssertTrue(model.items.isEmpty)
     }
 
@@ -118,11 +122,15 @@ final class NativeRegressionTests: XCTestCase {
         try repo.applyTags(itemId: "old", slugs: ["work"])
         let model = PanelViewModel(repository: repo)
         model.loadItems()
+        await model.waitForPendingReads()
         model.toggleFavorite("old")
+        await model.waitForPendingReads()
         XCTAssertFalse(try XCTUnwrap(model.items.first { $0.id == "old" }).isFavorite)
         model.togglePin("new")
+        await model.waitForPendingReads()
         XCTAssertEqual(model.items.first?.id, "new")
         model.setLeftFilter(.starred)
+        await model.waitForPendingReads()
         XCTAssertTrue(model.items.isEmpty)
     }
 
@@ -133,8 +141,10 @@ final class NativeRegressionTests: XCTestCase {
         try repo.toggleFavorite("first")
         let model = PanelViewModel(repository: repo)
         model.loadItems()
+        await model.waitForPendingReads()
         try await waitForPreview("first", in: model)
         model.deleteItem("first")
+        await model.waitForPendingReads()
         try await waitForPreview("second", in: model)
         XCTAssertEqual(model.starredCount, 0)
         XCTAssertEqual(model.typeCounts["text"], 1)
@@ -145,6 +155,7 @@ final class NativeRegressionTests: XCTestCase {
         try repo.insertItem(item("full"))
         let model = PanelViewModel(repository: repo)
         model.loadItems()
+        await model.waitForPendingReads()
         XCTAssertEqual(model.items.first?.content, "")
         var pasted: [ClipboardItem] = []
         model.onPaste = { pasted.append($0) }
@@ -153,6 +164,54 @@ final class NativeRegressionTests: XCTestCase {
         try repo.deleteItem("full")
         model.pasteItem("full")
         XCTAssertEqual(pasted.count, 1)
+    }
+
+    @MainActor func testFastSearchOnlyPastesLatestResultAndCleanReopenReusesRows() async throws {
+        let repo = try repository()
+        try repo.insertItem(item("alpha"))
+        try repo.insertItem(item("beta"))
+        let model = PanelViewModel(repository: repo)
+        model.isVisible = true
+        model.prepareForPresentation()
+        await model.waitForPendingReads()
+        let revision = model.itemsRevision
+        model.prepareForPresentation()
+        await model.waitForPendingReads()
+        XCTAssertEqual(model.itemsRevision, revision)
+
+        var pasted = [String]()
+        model.onPaste = { pasted.append($0.id) }
+        model.search("alpha")
+        model.pasteSelectionWhenReady()
+        model.search("beta")
+        model.pasteSelectionWhenReady()
+        await model.waitForPendingReads()
+        XCTAssertEqual(model.items.map(\.id), ["beta"])
+        XCTAssertEqual(model.previewItem?.id, "beta")
+        XCTAssertEqual(pasted, ["beta"])
+
+        model.search("alpha")
+        model.pasteSelectionWhenReady()
+        model.isVisible = false
+        await model.waitForPendingReads()
+        XCTAssertEqual(pasted, ["beta"])
+    }
+
+    @MainActor func testSearchCanPageBeyondFirstFiftyAndSelectionPreviewIsImmediate() async throws {
+        let repo = try repository()
+        for index in 0..<65 {
+            try repo.insertItem(item("result-\(index)", timestamp: Int64(index)))
+        }
+        let model = PanelViewModel(repository: repo)
+        model.search("result-")
+        await model.waitForPendingReads()
+        XCTAssertEqual(model.items.count, 50)
+        model.loadNextPage()
+        await model.waitForPendingReads()
+        XCTAssertEqual(Set(model.items.map(\.id)).count, 65)
+        XCTAssertFalse(model.hasMore)
+        model.setSelectedIndex(60)
+        XCTAssertEqual(model.previewItem?.id, model.items[60].id)
     }
 
     @MainActor func testWidgetFollowFilterAndClosePreservePinState() async throws {
@@ -173,13 +232,17 @@ final class NativeRegressionTests: XCTestCase {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
         let monitor = ClipboardMonitor(repository: repo, pasteboard: pasteboard)
-        var notifications = 0
-        monitor.onNewItemHandler = { _ in notifications += 1 }
+        let firstThree = expectation(description: "text, image, refreshed image")
+        firstThree.expectedFulfillmentCount = 3
+        var captured: [ClipboardItem] = []
+        monitor.onNewItemHandler = { item in
+            XCTAssertTrue(Thread.isMainThread)
+            captured.append(item)
+            firstThree.fulfill()
+        }
         pasteboard.setString("marker", forType: .string)
         monitor.poll()
         monitor.poll()
-        XCTAssertEqual(try repo.getItemCount(), 1)
-        XCTAssertEqual(notifications, 1)
         let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
             bytesPerRow: 0, bitsPerPixel: 0)!
@@ -190,12 +253,49 @@ final class NativeRegressionTests: XCTestCase {
             pasteboard.setData(png, forType: .png)
             monitor.poll()
         }
+        await fulfillment(of: [firstThree], timeout: 10)
         XCTAssertEqual(try repo.getItemCount(), 2)
-        XCTAssertEqual(notifications, 3)
+        XCTAssertEqual(captured.map(\.contentType), ["text", "image", "image"])
+        let images = captured.filter { $0.contentType == "image" }
+        XCTAssertEqual(Set(images.map(\.id)).count, 1)
+        XCTAssertEqual(images.first?.preview, "Image 2x2")
+
+        let refreshed = expectation(description: "refreshed text")
+        monitor.onNewItemHandler = { item in
+            XCTAssertEqual(item.id, captured.first?.id)
+            refreshed.fulfill()
+        }
         pasteboard.clearContents()
         pasteboard.setString("marker", forType: .string)
         monitor.poll()
-        XCTAssertEqual(notifications, 4)
+        await fulfillment(of: [refreshed], timeout: 10)
+    }
+
+    @MainActor func testClipboardPollReturnsWhileDatabaseBusyAndStopDrainsPendingSnapshot() async throws {
+        let repo = try repository()
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let monitor = ClipboardMonitor(repository: repo, pasteboard: pasteboard)
+        let lockHeld = expectation(description: "writer holds database")
+        let release = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do {
+                try repo.connection.transaction {
+                    lockHeld.fulfill()
+                    // The main thread can release the writer immediately after poll().
+                    // A synchronous capture would hold it here until the timeout.
+                    XCTAssertEqual(release.wait(timeout: .now() + 10), .success)
+                }
+            } catch {
+                XCTFail("Could not hold writer transaction: \(error)")
+            }
+        }
+        await fulfillment(of: [lockHeld], timeout: 10)
+        pasteboard.setString("capture while writer is busy", forType: .string)
+        monitor.poll()
+        release.signal()
+        monitor.stop()
+        XCTAssertEqual(try repo.getItems().map(\.content), ["capture while writer is busy"])
     }
 
     @MainActor func testQueueUsesResolvedContentDeduplicatesAndDoesNotConsumeWithoutPermission() async throws {
@@ -206,7 +306,8 @@ final class NativeRegressionTests: XCTestCase {
         var permitted = false
         var pastes = 0
         let queue = SequenceQueueManager(repository: repo, writeItem: { content, _ in writes.append(content); return true },
-            writeText: { writes.append($0) }, simulatePaste: { pastes += 1 }, canPaste: { permitted })
+            writeText: { writes.append($0) }, simulatePaste: { pastes += 1 }, canPaste: { permitted },
+            frontmostPID: { 42 }, pasteboardRevision: { 1 })
         queue.addMultiple(ids: ["one", "one", "missing", "two"])
         XCTAssertEqual(queue.count, 2)
         queue.pasteNext()
@@ -222,6 +323,73 @@ final class NativeRegressionTests: XCTestCase {
         try await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertEqual(writes, ["payload-one", "payload-two"])
         XCTAssertEqual(queue.count, 0)
+    }
+
+    @MainActor func testQueueKeepsItemWhenTargetOrClipboardChangesAndClearCancelsPendingPaste() async throws {
+        let repo = try repository()
+        try repo.insertItem(item("one"))
+        var pid: pid_t? = 42
+        var revision = 1
+        var events = 0
+        var reported = 0
+        let queue = SequenceQueueManager(repository: repo, writeItem: { _, _ in true },
+            simulatePaste: { events += 1 }, canPaste: { true },
+            frontmostPID: { pid }, pasteboardRevision: { revision })
+        queue.onPasted = { _, _ in reported += 1 }
+        queue.add(id: "one")
+        queue.pasteNext()
+        pid = 43
+        try await Task.sleep(nanoseconds: 160_000_000)
+        XCTAssertEqual(queue.count, 1)
+        queue.pasteNext()
+        revision += 1
+        try await Task.sleep(nanoseconds: 160_000_000)
+        XCTAssertEqual(queue.count, 1)
+        queue.pasteNext()
+        queue.clear()
+        try await Task.sleep(nanoseconds: 160_000_000)
+        XCTAssertEqual(events, 0)
+        XCTAssertEqual(reported, 0)
+    }
+
+    @MainActor func testMixedBatchKeepsNativeImageAndOnlyPastesRemainingItems() async throws {
+        let repo = try repository()
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let service = PasteService(pasteboard: board)
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0))
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        var image = item("picture", type: "image")
+        image.content = png.base64EncodedString()
+        for entry in [item("first"), image, item("two"), item("three")] { try repo.insertItem(entry) }
+        let queue = SequenceQueueManager(repository: repo, writeItem: { service.write(content: $0, contentType: $1) },
+            simulatePaste: {}, canPaste: { true }, frontmostPID: { 42 }, pasteboardRevision: { board.changeCount },
+            writeMixedBatch: { service.writeMixedBatch($0, separator: $1) })
+        queue.setBatchSeparator(" | ")
+        queue.addMultiple(ids: ["first", "picture", "two", "three"])
+        let first = expectation(description: "first item posted")
+        queue.onPasted = { _, _ in first.fulfill() }
+        queue.pasteNext()
+        await fulfillment(of: [first], timeout: 5)
+
+        let batch = expectation(description: "remaining mixed batch posted")
+        queue.onBatchPasted = { count in
+            XCTAssertEqual(count, 3)
+            batch.fulfill()
+        }
+        queue.pasteAll()
+        let objects = try XCTUnwrap(board.pasteboardItems)
+        XCTAssertEqual(objects.compactMap { $0.data(forType: .png) }, [png])
+        XCTAssertEqual(objects.compactMap { $0.string(forType: .string) }, ["payload-two | payload-three"])
+        await fulfillment(of: [batch], timeout: 5)
+        XCTAssertEqual(queue.count, 0)
+
+        let before = board.changeCount
+        let broken = SequenceQueueManager.QueueItem(id: "missing", content: "/does/not/exist.png", contentType: "image")
+        XCTAssertFalse(service.writeMixedBatch([broken], separator: " "))
+        XCTAssertEqual(board.changeCount, before)
     }
 
     @MainActor func testSettingsWindowContentSurvivesFirstOpenAndCloseCallback() async throws {

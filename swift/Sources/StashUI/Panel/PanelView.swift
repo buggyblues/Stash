@@ -21,7 +21,6 @@ public struct PanelView: View {
     public var onHide: () -> Void
 
     @ObservedObject private var localization = Localization.shared
-    @State private var searchText = ""
     @FocusState private var searchFocused: Bool
 
     public init(
@@ -55,6 +54,8 @@ public struct PanelView: View {
                 VStack(spacing: 0) {
                     if !usesSidebar { filterRegion }
                     content
+                        .disabled(!model.hasCurrentResults)
+                        .allowsHitTesting(model.hasCurrentResults)
                     statusBar
                 }
                 .background(theme.background)
@@ -95,26 +96,14 @@ public struct PanelView: View {
                 handleKey(event)
             }
         )
-        .onAppear {
-            model.loadItems()
-            model.loadTags()
-            model.updatePreviewSelection()
-        }
-        .onChange(of: model.selectedIndex) { _ in
-            model.updatePreviewSelection()
-        }
+        .onAppear { model.reloadIfNeeded() }
         .onChange(of: model.isVisible) { visible in
             if visible {
                 if model.editingItemId != nil {
                     DispatchQueue.main.async { InputFocus.focusEditor() }
                     return
                 }
-                searchText = ""
-                model.search("")
-                model.selectedIndex = 0
-                // Items captured while the panel was hidden are reloaded so the
-                // active filters apply again.
-                model.reloadIfNeeded()
+                model.prepareForPresentation()
                 // The focus is moved outside of the current view update, which
                 // SwiftUI does not accept.
                 DispatchQueue.main.async { searchFocused = true }
@@ -156,10 +145,7 @@ public struct PanelView: View {
             Toggle(L10n.t("panel.filter.byUsage"), isOn: Binding(
                 get: { model.sortBy == .usage }, set: { model.setSortBy($0 ? .usage : .recent) }))
             Button(L10n.t("panel.navigation.reset")) {
-                model.setLeftFilter(.all)
-                model.setFilterType(nil)
-                model.setSourceAppFilter(nil)
-                model.setSortBy(.recent)
+                model.resetFilters()
             }
             Divider()
             Menu(L10n.t("panel.navigation.layout")) {
@@ -191,6 +177,7 @@ public struct PanelView: View {
     private var statusBar: some View {
         HStack {
             Text(L10n.t("panel.status.items", ["count": String(model.items.count)]))
+            if model.isRefreshingRows { ProgressView().controlSize(.small) }
             Spacer()
             Text(L10n.t("panel.status.hint"))
         }
@@ -223,19 +210,16 @@ public struct PanelView: View {
             Image(systemName: Symbols.search)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(searchFocused ? theme.accentColor : theme.mutedForeground)
-            TextField("", text: $searchText, prompt: Text(L10n.t("panel.search.placeholder")).foregroundColor(theme.mutedForeground))
+            TextField("", text: Binding(get: { model.searchQuery }, set: { model.search($0) }),
+                      prompt: Text(L10n.t("panel.search.placeholder")).foregroundColor(theme.mutedForeground))
                 .accessibilityLabel(L10n.t("panel.search.placeholder"))
                 .textFieldStyle(.plain)
                 .font(.system(size: 12))
                 .foregroundColor(theme.foreground)
                 .autocorrectionDisabled()
                 .focused($searchFocused)
-                .onSubmit {
-                    model.search(searchText)
-                }
-            if !searchText.isEmpty {
+            if !model.searchQuery.isEmpty {
                 Button {
-                    searchText = ""
                     model.search("")
                 } label: {
                     Image(systemName: Symbols.clear)
@@ -256,22 +240,6 @@ public struct PanelView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(searchFocused ? theme.accentColor.opacity(0.7) : theme.border, lineWidth: searchFocused ? 1.5 : 0.5)
         )
-        .onChange(of: searchText) { newValue in
-            scheduleSearch(newValue)
-        }
-    }
-
-    @State private var searchTask: Task<Void, Never>?
-
-    private func scheduleSearch(_ value: String) {
-        searchTask?.cancel()
-        searchTask = Task {
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                model.search(value)
-            }
-        }
     }
 
     // MARK: - Filters
@@ -341,6 +309,7 @@ public struct PanelView: View {
                 theme: theme,
                 onToggleCollapse: { model.togglePreview() }
             )
+            .id(item.panelPayloadVersion)
         } else {
             PreviewEmptyView(theme: theme)
         }
@@ -491,6 +460,16 @@ public struct PanelView: View {
             }
         }
 
+        // Rows remain on screen while the next query runs. Actions must target
+        // the new results, including Enter pressed immediately after typing.
+        if !model.hasCurrentResults {
+            if info.key == "Enter" {
+                model.pasteSelectionWhenReady()
+                return true
+            }
+            if ["ArrowDown", "ArrowUp"].contains(info.key) { return true }
+        }
+
         switch info.key {
         case "ArrowRight" where settings.layoutMode == .bottom && !isInput:
             model.moveSelection(by: 1)
@@ -510,8 +489,8 @@ public struct PanelView: View {
                 model.addMultipleToQueue(selected)
                 NotificationCenter.default.post(name: .stashQueueAdd, object: selected.map(\.id))
                 model.clearSelection()
-            } else if let item = model.selectedItem {
-                model.pasteItem(item.id)
+            } else {
+                model.pasteSelectionWhenReady()
             }
             return true
         case "Escape":
@@ -530,15 +509,15 @@ public struct PanelView: View {
         if info.metaKey, !info.ctrlKey, !info.altKey,
            let character = Shortcut.physicalKey(info).first, ("1"..."9").contains(String(character)) {
             let index = Int(String(character))! - 1
-            if model.items.indices.contains(index) {
+            if model.hasCurrentResults, model.items.indices.contains(index) {
                 model.pasteItem(model.items[index].id)
                 return true
             }
             return false
         }
 
-        if Shortcut.matches(info, settings.addToQueueShortcut), !isInput || searchText.isEmpty || info.metaKey || info.ctrlKey || info.altKey {
-            if let item = model.selectedItem {
+        if Shortcut.matches(info, settings.addToQueueShortcut), !isInput || model.searchQuery.isEmpty || info.metaKey || info.ctrlKey || info.altKey {
+            if model.hasCurrentResults, let item = model.selectedItem {
                 model.addToQueue(item)
                 NotificationCenter.default.post(name: .stashQueueAdd, object: [item.id])
             }
@@ -548,7 +527,7 @@ public struct PanelView: View {
         // `d` deletes the selected item.
         if info.key == "d", !info.metaKey, !info.ctrlKey, !info.altKey {
             if isInput { return false }
-            if let item = model.selectedItem {
+            if model.hasCurrentResults, let item = model.selectedItem {
                 model.deleteItem(item.id)
             }
             return true
@@ -569,7 +548,7 @@ public struct PanelView: View {
             return true
         }
         if Shortcut.matches(info, settings.openTagShortcut) {
-            if !isInput, model.tagPickerItemId == nil, let item = model.selectedItem {
+            if model.hasCurrentResults, !isInput, model.tagPickerItemId == nil, let item = model.selectedItem {
                 model.openTagPicker(for: item.id)
                 return true
             }
@@ -581,7 +560,7 @@ public struct PanelView: View {
            info.key.count == 1,
            let character = info.key.first,
            character.isASCII, character.isLetter || character.isNumber {
-            searchText += event.characters ?? info.key
+            model.search(model.searchQuery + (event.characters ?? info.key))
             searchFocused = true
             return true
         }

@@ -100,7 +100,7 @@ public enum SyntaxHighlighter {
 
             while index < rawLine.endIndex {
                 let character = rawLine[index]
-                let remainder = String(rawLine[index...])
+                let remainder = rawLine[index...]
 
                 // Block comment
                 if !blockComments.isEmpty {
@@ -145,29 +145,22 @@ public enum SyntaxHighlighter {
 
                 // Numbers
                 if character.isNumber, !inBlockComment {
-                    var consumed = 0
-                    var text = ""
+                    var cursor = index
                     var seenDot = false
-                    for candidate in remainder {
-                        if candidate.isNumber || candidate == "_" {
-                            text.append(candidate)
-                            consumed += 1
-                        } else if candidate == "." && !seenDot && consumed + 1 < remainder.count,
-                                  remainder.index(remainder.startIndex, offsetBy: consumed + 1) < remainder.endIndex,
-                                  remainder[remainder.index(remainder.startIndex, offsetBy: consumed + 1)].isNumber {
+                    while cursor < rawLine.endIndex {
+                        let candidate = rawLine[cursor]
+                        let next = rawLine.index(after: cursor)
+                        if candidate == ".", !seenDot, next < rawLine.endIndex, rawLine[next].isNumber {
                             seenDot = true
-                            text.append(candidate)
-                            consumed += 1
-                        } else {
+                        } else if !candidate.isNumber && candidate != "_" {
                             break
                         }
+                        cursor = next
                     }
-                    if !text.isEmpty {
-                        flushPending()
-                        tokens.append(SyntaxToken(kind: .number, text: text))
-                        index = rawLine.index(index, offsetBy: consumed)
-                        continue
-                    }
+                    flushPending()
+                    tokens.append(SyntaxToken(kind: .number, text: String(rawLine[index..<cursor])))
+                    index = cursor
+                    continue
                 }
 
                 // Identifiers
@@ -228,7 +221,7 @@ public enum SyntaxHighlighter {
         return cursor < line.endIndex && line[cursor] == "("
     }
 
-    private static func readString(from text: String, delimiter: Character) -> (String, Int) {
+    private static func readString(from text: Substring, delimiter: Character) -> (String, Int) {
         var result = String(delimiter)
         var consumed = 1
         var escaped = false
@@ -270,10 +263,10 @@ public enum SyntaxHighlighter {
 
             while index < rawLine.endIndex {
                 let character = rawLine[index]
-                let remainder = String(rawLine[index...])
+                let remainder = rawLine[index...]
 
                 if inComment {
-                    if let end = remainder.range(of: "-->") {
+                    if let end = rawLine.range(of: "-->", range: index..<rawLine.endIndex) {
                         pending += String(remainder[remainder.startIndex..<end.upperBound])
                         flushPending()
                         tokens.append(SyntaxToken(kind: .comment, text: pending))
@@ -282,8 +275,8 @@ public enum SyntaxHighlighter {
                         index = end.upperBound
                         continue
                     }
-                    pending.append(character)
-                    index = rawLine.index(after: index)
+                    pending.append(contentsOf: remainder)
+                    index = rawLine.endIndex
                     continue
                 }
 
@@ -380,10 +373,10 @@ public enum SyntaxHighlighter {
 
             while index < rawLine.endIndex {
                 let character = rawLine[index]
-                let remainder = String(rawLine[index...])
+                let remainder = rawLine[index...]
 
                 if inBlockComment {
-                    if let end = remainder.range(of: "*/") {
+                    if let end = rawLine.range(of: "*/", range: index..<rawLine.endIndex) {
                         pending += String(remainder[remainder.startIndex..<end.upperBound])
                         flushPending()
                         pending = ""
@@ -391,8 +384,8 @@ public enum SyntaxHighlighter {
                         index = end.upperBound
                         continue
                     }
-                    pending.append(character)
-                    index = rawLine.index(after: index)
+                    pending.append(contentsOf: remainder)
+                    index = rawLine.endIndex
                     continue
                 }
 

@@ -268,6 +268,23 @@ final class SlugTests: XCTestCase {
 }
 
 final class JSONColorizerTests: XCTestCase {
+    func testLocalKeyContextAndWideIntegers() {
+        let json = #"{ "label" : "label", "size": 10000000000000000000 }"#
+        let fragments = JSONColorizer.tokenize(json)
+        XCTAssertEqual(fragments.filter { $0.text == #""label""# }.map(\.kind), [.key, .string])
+        XCTAssertEqual(fragments.map(\.text).joined(), json)
+        XCTAssertTrue(Formatters.formatJSON(json).formatted.contains("10000000000000000000"))
+    }
+
+    func testCommentTerminatorsPreserveIndicesAfterUnicodePrefix() {
+        for (language, snippet) in [(SyntaxLanguage.html, "字<!-- first -->尾"),
+                                    (.css, "字/* first */尾")] {
+            let text = SyntaxHighlighter.highlight(snippet, language: language)
+                .flatMap(\.tokens).map(\.text).joined()
+            XCTAssertEqual(text, snippet)
+        }
+    }
+
     func testDetectsKeysAndValues() {
         let fragments = JSONColorizer.tokenize("{\"key\": \"value\", \"n\": 1, \"b\": true, \"z\": null}")
         XCTAssertTrue(fragments.contains { $0.kind == .key && $0.text == "\"key\"" })

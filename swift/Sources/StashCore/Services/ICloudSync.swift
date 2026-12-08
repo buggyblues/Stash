@@ -62,7 +62,10 @@ public final class ICloudSync {
     private let stateURL: URL
     private let deviceIdURL: URL
 
-    private var timer: Timer?
+    private let worker = DispatchQueue(label: "com.zpaste.sync", qos: .utility)
+    @MainActor private var timer: Timer?
+    @MainActor private var syncing = false
+    @MainActor private var completions: [() -> Void] = []
     private var lastSyncTime: Int64 = 0
     private var processedFiles: Set<String> = []
     private var syncPassword: String?
@@ -89,79 +92,104 @@ public final class ICloudSync {
     public let deviceId: String
 
     public func setSyncPassword(_ password: String?) {
-        syncPassword = password
+        worker.sync { syncPassword = password }
     }
 
     // MARK: - Lifecycle
 
-    public func start() {
+    @MainActor public func start() {
         guard timer == nil else { return }
-        ensureSyncDirectory()
-        fullSync()
+        requestSync()
         let timer = Timer(timeInterval: Self.syncInterval, repeats: true) { [weak self] _ in
-            self?.exportChanges()
-            self?.importChanges()
+            Task { @MainActor in self?.requestSync() }
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
 
-    public func stop() {
+    @MainActor public func stop() {
         timer?.invalidate()
         timer = nil
     }
 
+    /// Manual and scheduled requests share the in-flight pass. UI callbacks
+    /// are delivered once the atomic writes and import transactions finish.
+    @MainActor public func requestSync(completion: (() -> Void)? = nil) {
+        if let completion { completions.append(completion) }
+        guard !syncing else { return }
+        syncing = true
+        worker.async {
+            self.exportOnWorker()
+            let imported = self.importOnWorker()
+            DispatchQueue.main.async {
+                self.syncing = false
+                let callbacks = self.completions
+                self.completions.removeAll()
+                if imported { self.onImported?() }
+                callbacks.forEach { $0() }
+            }
+        }
+    }
+
     public func fullSync() {
-        exportChanges()
-        importChanges()
+        let imported = worker.sync {
+            exportOnWorker()
+            return importOnWorker()
+        }
+        if imported { onImported?() }
     }
 
     public func syncNow() {
-        exportChanges()
-        importChanges()
+        fullSync()
     }
 
     // MARK: - Export
 
     public func exportChanges() {
+        worker.sync { exportOnWorker() }
+    }
+
+    private func exportOnWorker() {
         do {
-            ensureSyncDirectory()
-            cleanupOldSyncFiles()
-
+            try ensureSyncDirectory()
             let boundary = Self.now()
-            let items = try repository.getItems(options: GetItemsOptions(limit: -1))
-            let changes: [SyncChange] = items
-                .filter { $0.updatedAt >= lastSyncTime && $0.updatedAt <= boundary }
-                .map { item in
-                    SyncChange(
-                        operation: "add",
-                        item: item,
-                        timestamp: item.updatedAt,
-                        deviceId: deviceId
-                    )
-                }
-
-            guard !changes.isEmpty else { return }
-
-            let syncFile = SyncFile(deviceId: deviceId, changes: changes, exportedAt: Self.now())
-            let filename = "sync_\(deviceId)_\(Self.now())_\(UUID().uuidString.prefix(8)).json"
-
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-
-            let plaintext = try encoder.encode(syncFile)
-            let data: Data
-            if let password = syncPassword {
-                guard let plaintextString = String(data: plaintext, encoding: .utf8),
-                      let payload = try? Encryption.encryptWithPassword(plaintextString, password: password)
-                else { return }
-                let encrypted = EncryptedSyncFile(version: 2, encrypted: true, data: payload)
-                data = try encoder.encode(encrypted)
-            } else {
-                data = plaintext
+            // Capture workers and remote peers may commit an older timestamp.
+            // A sequence watermark preserves those writes even across a crash.
+            let pending = try repository.connection.scalarInt("SELECT MAX(sequence) FROM sync_pending_items")
+            if pending == 0 {
+                let hasChanges = try repository.connection.scalarInt(
+                    "SELECT EXISTS(SELECT 1 FROM clipboard_items WHERE updated_at BETWEEN ? AND ?)",
+                    [.int(lastSyncTime), .int(boundary)])
+                if hasChanges == 0 { return }
             }
-
-            try data.write(to: syncDirectory.appendingPathComponent(filename), options: .atomic)
+            // Only retire old deltas after the complete replacement is on disk.
+            let previous = try FileManager.default.contentsOfDirectory(atPath: syncDirectory.path)
+                .filter { $0.hasPrefix("sync_\(deviceId)_") && $0.hasSuffix(".json") }
+            let compact = previous.lazy.filter { !$0.hasSuffix(".snapshot.json") }.count >= 5
+            let snapshot = compact || lastSyncTime == 0
+            var batch: [SyncChange] = []
+            var bytes = 0
+            try repository.visitSyncItems(since: compact ? nil : lastSyncTime, through: boundary, pendingThrough: pending) { item in
+                let change = SyncChange(operation: "add", item: item, timestamp: item.updatedAt, deviceId: deviceId)
+                let size = item.content.utf8.count + (item.preview?.utf8.count ?? 0)
+                    + (item.metadata?.utf8.count ?? 0) + 256
+                if !batch.isEmpty && (bytes + size > 8 * 1024 * 1024 || batch.count >= 4096) {
+                    try writeBatch(batch, at: boundary, snapshot: snapshot)
+                    batch.removeAll(keepingCapacity: true)
+                    bytes = 0
+                }
+                batch.append(change)
+                bytes += size
+            }
+            if !batch.isEmpty { try writeBatch(batch, at: boundary, snapshot: snapshot) }
+            if compact {
+                for old in previous {
+                    try? FileManager.default.removeItem(at: syncDirectory.appendingPathComponent(old))
+                }
+            }
+            if pending > 0 {
+                try repository.connection.execute("DELETE FROM sync_pending_items WHERE sequence <= ?", [.int(Int64(pending))])
+            }
             lastSyncTime = boundary
             saveState()
         } catch {
@@ -169,39 +197,70 @@ public final class ICloudSync {
         }
     }
 
+    private func writeBatch(_ changes: [SyncChange], at boundary: Int64, snapshot: Bool) throws {
+        let encoder = JSONEncoder()
+        let file = SyncFile(deviceId: deviceId, changes: changes, exportedAt: boundary)
+        let plaintext = try encoder.encode(file)
+        let data: Data
+        if let password = syncPassword {
+            let payload = try Encryption.encryptWithPassword(String(decoding: plaintext, as: UTF8.self), password: password)
+            data = try encoder.encode(EncryptedSyncFile(version: 2, encrypted: true, data: payload))
+        } else {
+            data = plaintext
+        }
+        let suffix = snapshot ? ".snapshot.json" : ".json"
+        let filename = "sync_\(deviceId)_\(boundary)_\(UUID().uuidString)\(suffix)"
+        try data.write(to: syncDirectory.appendingPathComponent(filename), options: .atomic)
+    }
+
     // MARK: - Import
 
     public func importChanges() {
+        if worker.sync(execute: { importOnWorker() }) { onImported?() }
+    }
+
+    private func importOnWorker() -> Bool {
+        var imported = false
         do {
-            ensureSyncDirectory()
+            try ensureSyncDirectory()
             let files = try FileManager.default.contentsOfDirectory(atPath: syncDirectory.path)
-                .filter { $0.hasPrefix("sync_") && $0.hasSuffix(".json") && !$0.contains(deviceId) }
+                .filter { $0.hasPrefix("sync_") && $0.hasSuffix(".json") && !$0.hasPrefix("sync_\(deviceId)_") }
                 .sorted()
 
+            let oldProcessed = processedFiles
+            processedFiles.formIntersection(files)
             for file in files where !processedFiles.contains(file) {
                 do {
                     let url = syncDirectory.appendingPathComponent(file)
-                    let content = try String(contentsOf: url, encoding: .utf8)
-                    guard let syncFile = parseSyncFile(content) else { continue }
-                    try repository.connection.transaction {
-                        for change in syncFile.changes { try apply(change) }
+                    let data = try Data(contentsOf: url)
+                    guard let syncFile = parseSyncFile(data) else { continue }
+                    let modified = try repository.connection.transaction {
+                        var modified = false
+                        for change in syncFile.changes {
+                            if try apply(change) { modified = true }
+                        }
+                        return modified
                     }
                     processedFiles.insert(file)
-                    onImported?()
+                    imported = imported || modified
                 } catch {
                     NSLog("[iCloudSync] failed to import \(file)")
                 }
             }
 
-            saveState()
+            if processedFiles != oldProcessed { saveState() }
         } catch {
             NSLog("[iCloudSync] import error: \(error.localizedDescription)")
         }
+        return imported
     }
 
     /// Parses a sync file, handling both the encrypted v2 and legacy formats.
     func parseSyncFile(_ content: String) -> SyncFile? {
-        guard let data = content.data(using: .utf8) else { return nil }
+        parseSyncFile(Data(content.utf8))
+    }
+
+    private func parseSyncFile(_ data: Data) -> SyncFile? {
 
         if let encrypted = try? JSONDecoder().decode(EncryptedSyncFile.self, from: data) {
             guard encrypted.version == 2, encrypted.encrypted else { return nil }
@@ -225,54 +284,37 @@ public final class ICloudSync {
         remote.updatedAt > local.updatedAt ? remote : local
     }
 
-    private func apply(_ change: SyncChange) throws {
+    private func apply(_ change: SyncChange) throws -> Bool {
         switch change.operation {
         case "add", "update":
             let existing = try repository.getItemByHash(change.item.contentHash)
                 ?? repository.getItemById(change.item.id)
             var merged = change.item
             if let existing {
-                merged = resolveConflict(local: existing, remote: change.item)
+                guard change.item.updatedAt > existing.updatedAt else { return false }
                 merged.id = existing.id
-                merged.isFavorite = existing.isFavorite || change.item.isFavorite
-                merged.isPinned = existing.isPinned || change.item.isPinned
-                merged.updatedAt = max(existing.updatedAt, change.item.updatedAt)
+                if try !repository.getItemTagSlugs(existing.id).isEmpty { merged.isFavorite = false }
                 try repository.updateItem(merged)
             } else {
                 try repository.insertItem(merged)
             }
-            let slugs = change.item.tagSlugList
-            if !slugs.isEmpty { try repository.applyTags(itemId: merged.id, slugs: slugs) }
+            try repository.applyTags(itemId: merged.id, slugs: change.item.tagSlugList, modifiedAt: merged.updatedAt)
+            return true
         case "delete":
-            if let existing = try repository.getItemById(change.item.id), existing.updatedAt <= change.timestamp {
-                try repository.deleteItem(existing.id)
-            }
+            let existing = try repository.getItemByHash(change.item.contentHash)
+                ?? repository.getItemById(change.item.id)
+            guard let existing, existing.updatedAt <= change.timestamp else { return false }
+            try repository.deleteItem(existing.id)
+            return true
         default:
-            break
+            return false
         }
     }
 
     // MARK: - Housekeeping
 
-    private func ensureSyncDirectory() {
-        try? FileManager.default.createDirectory(at: syncDirectory, withIntermediateDirectories: true)
-    }
-
-    private func cleanupOldSyncFiles() {
-        guard let files = try? FileManager.default.contentsOfDirectory(atPath: syncDirectory.path) else { return }
-        let ownFiles = files
-            .filter { $0.hasPrefix("sync_\(deviceId)_") && $0.hasSuffix(".json") }
-            .sorted()
-
-        if ownFiles.count > 5 {
-            for file in ownFiles.prefix(ownFiles.count - 5) {
-                try? FileManager.default.removeItem(at: syncDirectory.appendingPathComponent(file))
-            }
-        }
-
-        // Drop bookkeeping entries for files that no longer exist.
-        let remaining = Set(files)
-        processedFiles = processedFiles.filter { remaining.contains($0) }
+    private func ensureSyncDirectory() throws {
+        try FileManager.default.createDirectory(at: syncDirectory, withIntermediateDirectories: true)
     }
 
     private func loadState() {

@@ -55,6 +55,9 @@ public enum ContentDetector {
         try! NSRegularExpression(pattern: "^\\s*[{}]\\s*$", options: [.anchorsMatchLines])
     ]
 
+    // Every code indicator requires a lowercase ASCII letter, '=' or a brace.
+    private static let codeSignal = try! NSRegularExpression(pattern: "[a-z={}]")
+
     private static let languagePatterns: [(String, NSRegularExpression)] = [
         ("typescript", try! NSRegularExpression(
             pattern: "\\b(interface|type|enum|namespace|as\\s+\\w+|:\\s*(string|number|boolean|any))\\b")),
@@ -82,16 +85,17 @@ public enum ContentDetector {
     /// Classifies the given text.
     public static func detect(_ text: String) -> DetectionResult {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let range = NSRange(location: 0, length: trimmed.utf16.count)
 
         // URL
-        if matches(urlRegex, trimmed) {
+        if matches(urlRegex, trimmed, range) {
             return DetectionResult(type: .url)
         }
 
         // Color
-        if matches(colorHexRegex, trimmed)
-            || matches(colorRGBRegex, trimmed)
-            || matches(colorHSLRegex, trimmed) {
+        if matches(colorHexRegex, trimmed, range)
+            || matches(colorRGBRegex, trimmed, range)
+            || matches(colorHSLRegex, trimmed, range) {
             return DetectionResult(type: .color, metadata: ["value": trimmed])
         }
 
@@ -104,7 +108,7 @@ public enum ContentDetector {
         }
 
         // Base64
-        if matches(base64Regex, trimmed) && trimmed.count > 30 {
+        if range.length > 30 && matches(base64Regex, trimmed, range) {
             if let decoded = Data(base64Encoded: trimmed), !decoded.isEmpty,
                decoded.base64EncodedString() == trimmed {
                 return DetectionResult(type: .base64)
@@ -112,16 +116,24 @@ public enum ContentDetector {
         }
 
         // File path
-        if matches(filePathRegex, trimmed) && !trimmed.contains("\n") {
+        if matches(filePathRegex, trimmed, range) && !trimmed.contains("\n") {
             return DetectionResult(type: .filePath)
         }
 
-        // Code detection
-        let score = codeIndicators.reduce(0) { total, regex in
-            total + (matches(regex, trimmed) ? 1 : 0)
+        if trimmed.contains(";") && trimmed.contains("{") && trimmed.contains("}") {
+            return DetectionResult(type: .code, metadata: ["language": detectLanguage(trimmed, range: range)])
         }
-        if score >= 2 || (trimmed.contains(";") && trimmed.contains("{") && trimmed.contains("}")) {
-            return DetectionResult(type: .code, metadata: ["language": detectLanguage(trimmed)])
+        // A single scan handles prose with no ASCII code markers. ASCII-leading
+        // text can go straight into the original priority-ordered recognizers.
+        if let first = trimmed.utf8.first, first >= 0x80, !matches(codeSignal, trimmed, range) {
+            return DetectionResult(type: .text)
+        }
+        var score = 0
+        for regex in codeIndicators where matches(regex, trimmed, range) {
+            score += 1
+            if score == 2 {
+                return DetectionResult(type: .code, metadata: ["language": detectLanguage(trimmed, range: range)])
+            }
         }
 
         return DetectionResult(type: .text)
@@ -129,15 +141,18 @@ public enum ContentDetector {
 
     /// Guesses the programming language of a code snippet.
     public static func detectLanguage(_ text: String) -> String {
-        for (language, regex) in languagePatterns where matches(regex, text) {
+        detectLanguage(text, range: NSRange(location: 0, length: text.utf16.count))
+    }
+
+    private static func detectLanguage(_ text: String, range: NSRange) -> String {
+        for (language, regex) in languagePatterns where matches(regex, text, range) {
             return language
         }
         return "plaintext"
     }
 
-    private static func matches(_ regex: NSRegularExpression?, _ text: String) -> Bool {
+    private static func matches(_ regex: NSRegularExpression?, _ text: String, _ range: NSRange) -> Bool {
         guard let regex else { return false }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.firstMatch(in: text, options: [], range: range) != nil
+        return regex.rangeOfFirstMatch(in: text, options: [], range: range).location != NSNotFound
     }
 }

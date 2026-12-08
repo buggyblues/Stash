@@ -27,13 +27,13 @@ public struct ClipboardListView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 2) {
-                    ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
+                    ForEach(model.indexedItems, id: \.element.id) { index, item in
                         ClipboardRowView(
                             item: item,
                             index: index,
                             isSelected: model.selectedIndex == index,
                             isMultiSelected: model.isItemSelected(item.id),
-                            queuePosition: model.isItemInQueue(item.id) ? model.queuePosition(for: item.id) : 0,
+                            queuePosition: model.queuePosition(for: item.id),
                             model: model,
                             theme: theme,
                             iconStore: iconStore
@@ -56,6 +56,9 @@ public struct ClipboardListView: View {
                 }
                 .padding(.vertical, 6)
                 .padding(.horizontal, 6)
+            }
+            .onChange(of: model.itemsRevision) { _ in
+                if let item = model.selectedItem { proxy.scrollTo(item.id) }
             }
             .onChange(of: model.selectedIndex) { index in
                 guard model.items.indices.contains(index) else { return }
@@ -387,8 +390,9 @@ struct ImageRowContent: View {
                 .foregroundColor(theme.foreground)
                 .lineLimit(1)
         }
-        .task {
+        .task(id: item.panelPayloadVersion) {
             let content = await model.loadItemContent(item.id) ?? item.content
+            guard !Task.isCancelled else { return }
             loader.load(content: content, key: item.contentHash)
         }
     }

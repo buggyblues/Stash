@@ -2,13 +2,60 @@ import Combine
 import Foundation
 import StashCore
 
-/// The state of the clipboard panel.
-///
-/// It mirrors the previous `clipboardStore.ts`, including the selection model,
-/// the filter combinations, the lazy content loading and the paste queue.
-///
-/// The model is confined to the main actor: the item list is read from
-/// background tasks as well, so it must not be mutated concurrently.
+/// Serialize panel reads and skip superseded work before it enters SQLite.
+private actor PanelReader {
+    let repository: Repository
+
+    init(_ repository: Repository) {
+        self.repository = (try? repository.makePanelReader()) ?? repository
+    }
+
+    func items(_ options: GetItemsOptions) throws -> [ClipboardItem] {
+        try Task.checkCancellation()
+        return try repository.getItems(options: options)
+    }
+
+    func item(_ id: String) throws -> ClipboardItem? {
+        try Task.checkCancellation()
+        return try repository.getItemById(id)
+    }
+
+    struct Sidebar: Sendable {
+        var starred: Int
+        var types: [String: Int]
+        var sources: [SourceApp]
+        var tags: [TagWithCount]
+    }
+
+    func sidebar(_ options: ContentTypeCountsOptions) throws -> Sidebar {
+        try Task.checkCancellation()
+        return try Sidebar(starred: repository.getStarredCount(),
+                           types: repository.getContentTypeCounts(options: options),
+                           sources: repository.getSourceApps(),
+                           tags: repository.listTagsWithCounts())
+    }
+}
+
+/// Provides stable row IDs and indices without copying every item on selection changes.
+struct IndexedClipboardItems: RandomAccessCollection {
+    let items: [ClipboardItem]
+    var startIndex: Int { items.startIndex }
+    var endIndex: Int { items.endIndex }
+    subscript(index: Int) -> (offset: Int, element: ClipboardItem) { (index, items[index]) }
+}
+
+struct PanelPayloadVersion: Hashable, Sendable {
+    let id: String
+    let hash: String
+}
+
+extension ClipboardItem {
+    var panelPayloadVersion: PanelPayloadVersion {
+        PanelPayloadVersion(id: id, hash: contentHash)
+    }
+}
+
+/// The displayed panel state is confined to the main actor.
 @MainActor
 public final class PanelViewModel: ObservableObject {
     // MARK: - List state
@@ -19,6 +66,7 @@ public final class PanelViewModel: ObservableObject {
     @Published public var searchQuery = ""
     @Published public var hasMore = true
     @Published public var isLoadingMore = false
+    @Published private(set) var isRefreshingRows = false
     @Published public var starredCount = 0
 
     // MARK: - Filters
@@ -56,7 +104,9 @@ public final class PanelViewModel: ObservableObject {
     @Published public var tagPickerCursor = 0
     /// The tag slugs currently applied to the item the picker was opened for.
     @Published public var appliedTagSlugs: Set<String> = []
-    @Published public var isVisible = false
+    @Published public var isVisible = false {
+        didSet { if !isVisible { pendingPasteOptions = nil } }
+    }
     /// Set while an inline title editor is open. The editor consumes the
     /// Enter and Escape keys before the panel handles them.
     @Published public var isEditingTitle = false
@@ -68,8 +118,16 @@ public final class PanelViewModel: ObservableObject {
     // MARK: - Dependencies
 
     private let repository: Repository
-    private var pendingContentRequests: [String: Task<String?, Never>] = [:]
-    private var previewTask: Task<Void, Never>?
+    private var pendingContentRequests: [PanelPayloadVersion: Task<String?, Never>] = [:]
+    private let reader: PanelReader
+    private var listTask: Task<Void, Never>?
+    private var sidebarTask: Task<Void, Never>?
+    private var pageTask: Task<Void, Never>?
+    private var displayedOptions: GetItemsOptions?
+    private var pendingPasteOptions: GetItemsOptions?
+
+    var indexedItems: IndexedClipboardItems { IndexedClipboardItems(items: items) }
+    var hasCurrentResults: Bool { !isRefreshingRows && displayedOptions == listOptions }
 
     /// The database the panel reads from.
     public var database: Repository { repository }
@@ -84,6 +142,7 @@ public final class PanelViewModel: ObservableObject {
 
     public init(repository: Repository) {
         self.repository = repository
+        reader = PanelReader(repository)
     }
 
     // MARK: - Derived state
@@ -105,150 +164,190 @@ public final class PanelViewModel: ObservableObject {
 
     // MARK: - Loading
 
+    private var listOptions: GetItemsOptions {
+        GetItemsOptions(limit: 50, contentType: filterType, leftFilter: leftFilter,
+                        sourceApp: sourceAppFilter, sortBy: sortBy,
+                        includeContent: false, searchQuery: searchQuery)
+    }
+
     public func loadItems() {
-        let options = GetItemsOptions(
-            limit: 50,
-            offset: 0,
-            contentType: filterType,
-            favoritesOnly: false,
-            leftFilter: leftFilter,
-            sourceApp: sourceAppFilter,
-            sortBy: sortBy,
-            includeContent: false,
-            searchQuery: searchQuery
-        )
+        if hasPendingReload { hasPendingReload = false }
+        reloadRows()
+        refreshSidebar()
+    }
 
-        let loadedContent = Dictionary(
-            uniqueKeysWithValues: items.filter { !$0.content.isEmpty }.map { ($0.id, $0.content) }
-        )
-
-        do {
-            let fetched = try repository.getItems(options: options)
-            items = fetched.map { item -> ClipboardItem in
-                guard let content = loadedContent[item.id] else { return item }
-                var copy = item
-                copy.content = content
-                return copy
+    private func reloadRows(selectionID: String? = nil, fallbackIndex: Int = 0) {
+        listTask?.cancel()
+        if !isRefreshingRows { isRefreshingRows = true }
+        pageTask?.cancel()
+        pageTask = nil
+        if isLoadingMore { isLoadingMore = false }
+        let options = listOptions
+        if pendingPasteOptions != options { pendingPasteOptions = nil }
+        listTask = Task { [weak self, reader] in
+            do {
+                let fetched = try await reader.items(options)
+                guard !Task.isCancelled, let self else { return }
+                // A sync import can replace the payload while retaining the item ID.
+                let loaded = Dictionary(self.items.lazy.filter { !$0.content.isEmpty }
+                    .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                self.displayedOptions = options
+                self.items = fetched.map { item in
+                    guard let old = loaded[item.id], old.contentHash == item.contentHash else { return item }
+                    var copy = item
+                    copy.content = old.content
+                    return copy
+                }
+                self.itemsRevision += 1
+                self.hasMore = fetched.count == options.limit
+                self.selectedItems.formIntersection(self.items.map(\.id))
+                let index = selectionID.flatMap { id in self.items.firstIndex { $0.id == id } }
+                self.setSelectedIndex(index ?? fallbackIndex)
+                self.listTask = nil
+                self.isRefreshingRows = false
+                let shouldPaste = self.pendingPasteOptions == options && self.isVisible
+                self.pendingPasteOptions = nil
+                if shouldPaste, let item = self.selectedItem { self.pasteItem(item.id) }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.listTask = nil
+                self.isRefreshingRows = false
+                self.pendingPasteOptions = nil
+                self.hasPendingReload = true
+                NSLog("[Panel] failed to load items: \(error.localizedDescription)")
             }
-            itemsRevision += 1
-            selectedIndex = 0
-            hasMore = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && fetched.count >= 50
-            selectedItems.formIntersection(Set(items.map(\.id)))
-            updatePreviewSelection()
-        } catch {
-            NSLog("[Panel] failed to load items: \(error.localizedDescription)")
         }
-
-        loadStarredCount()
-        loadTypeCounts()
-        loadSourceApps()
     }
 
     public func loadNextPage() {
-        guard !isLoadingMore, hasMore, searchQuery.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        guard !isLoadingMore, hasMore, hasCurrentResults else { return }
         isLoadingMore = true
-        defer { isLoadingMore = false }
-
-        let options = GetItemsOptions(
-            limit: 50,
-            offset: items.count,
-            contentType: filterType,
-            favoritesOnly: false,
-            leftFilter: leftFilter,
-            sourceApp: sourceAppFilter,
-            sortBy: sortBy,
-            includeContent: false
-        )
-
-        do {
-            let more = try repository.getItems(options: options)
-            items.append(contentsOf: more)
-            hasMore = more.count >= 50
-        } catch {
-            NSLog("[Panel] failed to load more items: \(error.localizedDescription)")
+        var options = listOptions
+        options.offset = items.count
+        pageTask = Task { [weak self, reader] in
+            do {
+                let page = try await reader.items(options)
+                guard !Task.isCancelled, let self else { return }
+                // External writes may shift offsets between reads.
+                var existing = Set(self.items.map(\.id))
+                let additions = page.filter { existing.insert($0.id).inserted }
+                self.items.append(contentsOf: additions)
+                self.hasMore = page.count == options.limit && !additions.isEmpty
+            } catch {
+                guard !Task.isCancelled else { return }
+                NSLog("[Panel] failed to load more items: \(error.localizedDescription)")
+            }
+            self?.isLoadingMore = false
+            self?.pageTask = nil
         }
     }
 
-    public func loadStarredCount() {
-        starredCount = (try? repository.getStarredCount()) ?? 0
+    private func refreshSidebar() {
+        sidebarTask?.cancel()
+        let options = ContentTypeCountsOptions(leftFilter: leftFilter, sourceApp: sourceAppFilter)
+        sidebarTask = Task { [weak self, reader] in
+            do {
+                let sidebar = try await reader.sidebar(options)
+                guard !Task.isCancelled, let self else { return }
+                if self.starredCount != sidebar.starred { self.starredCount = sidebar.starred }
+                if self.typeCounts != sidebar.types { self.typeCounts = sidebar.types }
+                if self.sourceApps != sidebar.sources { self.sourceApps = sidebar.sources }
+                if self.tags != sidebar.tags { self.tags = sidebar.tags }
+            } catch {
+                guard !Task.isCancelled else { return }
+                NSLog("[Panel] failed to refresh filters: \(error.localizedDescription)")
+            }
+            self?.sidebarTask = nil
+        }
     }
 
-    public func loadTypeCounts() {
-        let counts = (try? repository.getContentTypeCounts(
-            options: ContentTypeCountsOptions(leftFilter: leftFilter, sourceApp: sourceAppFilter)
-        )) ?? [:]
-        typeCounts = counts
-    }
+    public func loadStarredCount() { refreshSidebar() }
+    public func loadTypeCounts() { refreshSidebar() }
+    public func loadSourceApps() { refreshSidebar() }
+    public func loadTags() { refreshSidebar() }
 
-    public func loadSourceApps() {
-        sourceApps = (try? repository.getSourceApps()) ?? []
-    }
-
-    public func loadTags() {
-        tags = (try? repository.listTagsWithCounts()) ?? []
+    /// Waits for the requested rows, page and sidebar to be published.
+    func waitForPendingReads() async {
+        await listTask?.value
+        await pageTask?.value
+        await sidebarTask?.value
     }
 
     /// Loads the (potentially large) content of an item on demand.
     public func loadItemContent(_ id: String) async -> String? {
-        if let existing = items.first(where: { $0.id == id }), !existing.content.isEmpty {
-            return existing.content
+        guard !Task.isCancelled else { return nil }
+        guard let summary = items.first(where: { $0.id == id }) else {
+            return (try? await reader.item(id))?.content
         }
-        if let pending = pendingContentRequests[id] {
-            return await pending.value
-        }
+        if !summary.content.isEmpty { return summary.content }
+        let version = summary.panelPayloadVersion
+        if let pending = pendingContentRequests[version] { return await pending.value }
 
-        let repository = self.repository
-        let task = Task<String?, Never> { [repository] in
-            // The database read happens off the main actor.
-            let result = await Task.detached(priority: .userInitiated) {
-                try? repository.getItemContent(id)
-            }.value
-            guard let result else { return nil }
-            await MainActor.run {
-                guard let index = self.items.firstIndex(where: { $0.id == id }) else { return }
-                self.items[index].content = result.content
-                self.items[index].contentType = result.contentType
-                self.items[index].metadata = result.metadata
-            }
-            return result.content
+        let task = Task<String?, Never> { [weak self, reader] in
+            guard let full = try? await reader.item(id), full.panelPayloadVersion == version,
+                  let self, let index = self.items.firstIndex(where: { $0.panelPayloadVersion == version })
+            else { return nil }
+            self.items[index].content = full.content
+            return full.content
         }
-        pendingContentRequests[id] = task
+        pendingContentRequests[version] = task
         let value = await task.value
-        pendingContentRequests.removeValue(forKey: id)
+        pendingContentRequests.removeValue(forKey: version)
         return value
     }
 
     // MARK: - Search
 
     public func search(_ query: String) {
+        guard searchQuery != query else {
+            reloadIfNeeded()
+            return
+        }
         searchQuery = query
-        loadItems()
+        reloadRows()
     }
 
     // MARK: - Filters
 
     public func setFilterType(_ type: String?) {
+        guard filterType != type else { return }
         filterType = type
-        loadItems()
+        reloadRows()
         onFilterChanged?()
     }
 
     public func setLeftFilter(_ filter: LeftFilter) {
+        guard leftFilter != filter else { return }
         leftFilter = filter
-        loadItems()
-        loadTags()
+        reloadRows()
+        refreshSidebar()
         onFilterChanged?()
     }
 
     public func setSourceAppFilter(_ bundleId: String?) {
+        guard sourceAppFilter != bundleId else { return }
         sourceAppFilter = bundleId
-        loadItems()
+        reloadRows()
+        refreshSidebar()
         onFilterChanged?()
     }
 
     public func setSortBy(_ sort: SortBy) {
+        guard sortBy != sort else { return }
         sortBy = sort
-        loadItems()
+        reloadRows()
+        onFilterChanged?()
+    }
+
+    func resetFilters() {
+        guard leftFilter != .all || filterType != nil || sourceAppFilter != nil || sortBy != .recent else { return }
+        let sidebarChanged = leftFilter != .all || sourceAppFilter != nil
+        leftFilter = .all
+        filterType = nil
+        sourceAppFilter = nil
+        sortBy = .recent
+        reloadRows()
+        if sidebarChanged { refreshSidebar() }
         onFilterChanged?()
     }
 
@@ -261,11 +360,9 @@ public final class PanelViewModel: ObservableObject {
     // MARK: - Selection
 
     public func setSelectedIndex(_ index: Int) {
-        guard !items.isEmpty else {
-            selectedIndex = 0
-            return
-        }
-        selectedIndex = min(max(index, 0), items.count - 1)
+        let next = min(max(index, 0), max(0, items.count - 1))
+        if selectedIndex != next { selectedIndex = next }
+        updatePreviewSelection()
     }
 
     public func moveSelection(by offset: Int) {
@@ -284,23 +381,24 @@ public final class PanelViewModel: ObservableObject {
         selectedItems.removeAll()
     }
 
-    /// The item whose preview is shown. It follows the selection after a
-    /// short delay, exactly like the previous implementation.
     public func updatePreviewSelection() {
-        previewTask?.cancel()
         let target = selectedItem?.id
-        previewTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                self?.previewItemId = target
-            }
-        }
+        if previewItemId != target { previewItemId = target }
     }
 
     public var previewItem: ClipboardItem? {
+        if selectedItem?.id == previewItemId { return selectedItem }
         guard let previewItemId else { return nil }
         return items.first { $0.id == previewItemId }
+    }
+
+    /// Enter during a search applies only to that query's eventual result.
+    func pasteSelectionWhenReady() {
+        if hasCurrentResults, let item = selectedItem {
+            pasteItem(item.id)
+        } else if listTask != nil {
+            pendingPasteOptions = listOptions
+        }
     }
 
     // MARK: - Item actions
@@ -311,10 +409,8 @@ public final class PanelViewModel: ObservableObject {
             let index = selectedIndex
             selectedItems.remove(id)
             if editingItemId == id { editingItemId = nil }
-            loadItems()
-            setSelectedIndex(index)
-            updatePreviewSelection()
-            loadTags()
+            reloadRows(fallbackIndex: index)
+            refreshSidebar()
             onDataChanged?()
         } catch { NSLog("[Panel] delete failed: \(error)") }
     }
@@ -344,19 +440,13 @@ public final class PanelViewModel: ObservableObject {
         do {
             try repository.clearAll()
             loadItems()
-            loadTags()
             onDataChanged?()
         } catch { NSLog("[Panel] clear failed: \(error)") }
     }
 
     private func refreshAfterMutation() {
-        let selection = selectedItem?.id
-        loadItems()
-        if let selection, let index = items.firstIndex(where: { $0.id == selection }) {
-            selectedIndex = index
-        }
-        updatePreviewSelection()
-        loadTags()
+        reloadRows(selectionID: selectedItem?.id)
+        refreshSidebar()
         onDataChanged?()
     }
 
@@ -376,18 +466,28 @@ public final class PanelViewModel: ObservableObject {
     }
 
     public func addItem(_ item: ClipboardItem) {
-        hasPendingReload = true
         if isVisible {
-            refreshAfterMutation()
-            hasPendingReload = false
+            reloadRows(selectionID: selectedItem?.id)
+            refreshSidebar()
+        } else if !hasPendingReload {
+            hasPendingReload = true
         }
     }
 
     /// Reloads the list when items were captured while the panel was hidden.
     public func reloadIfNeeded() {
-        guard hasPendingReload else { return }
-        hasPendingReload = false
-        loadItems()
+        if hasPendingReload || (displayedOptions == nil && listTask == nil) { loadItems() }
+    }
+
+    func prepareForPresentation() {
+        let clearedQuery = !searchQuery.isEmpty
+        if clearedQuery { searchQuery = "" }
+        setSelectedIndex(0)
+        if hasPendingReload || (displayedOptions == nil && listTask == nil) {
+            loadItems()
+        } else if clearedQuery {
+            reloadRows()
+        }
     }
 
     // MARK: - Queue
