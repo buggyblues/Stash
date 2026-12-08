@@ -88,9 +88,7 @@ public struct CodePreviewView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(lines.indices, id: \.self) { index in
-                    lines[index].tokens.reduce(Text("")) { text, token in
-                        text + Text(token.text).foregroundColor(theme.color(for: token.kind))
-                    }
+                    Text(attributedLine(lines[index]))
                     .font(.system(size: 12, design: .monospaced))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
@@ -106,6 +104,18 @@ public struct CodePreviewView: View {
             guard !Task.isCancelled else { return }
             highlighted = lines
         }
+    }
+
+    private func attributedLine(_ line: SyntaxHighlighter.Line) -> AttributedString {
+        // Concatenating SwiftUI Text creates recursive storage that can overflow
+        // the stack when a long line contains thousands of highlighted tokens.
+        var result = AttributedString()
+        for token in line.tokens {
+            var fragment = AttributedString(token.text)
+            fragment.foregroundColor = theme.color(for: token.kind)
+            result.append(fragment)
+        }
+        return result
     }
 }
 
